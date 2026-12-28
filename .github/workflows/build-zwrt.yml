@@ -1,0 +1,229 @@
+name: Build ZWRT v24 (STAR SG350H)
+
+on:
+  workflow_dispatch:
+    inputs:
+      zwrt_ref:
+        description: 'ZWRT 基线 commit / 分支'
+        required: false
+        default: '7de14a2'
+      jobs:
+        description: '并行编译任务数'
+        required: false
+        default: '4'
+  push:
+    paths:
+      - '.build-trigger'
+
+permissions:
+  contents: write
+
+env:
+  ZWRT_REPO: https://github.com/fxfall/ZWRT.git
+  BUNDLE_URL: https://aka.doubaocdn.com/s/MmRUokPn2v
+
+jobs:
+  build:
+    name: 编译 v24 固件
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+
+    steps:
+      - name: 释放磁盘空间
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+                      /usr/share/swift /usr/local/azure-cli-edge 2>/dev/null || true
+          sudo apt-get clean
+          df -h / | tail -1
+
+      - name: 检出本仓库
+        uses: actions/checkout@v4
+
+      - name: 准备 v24 对齐文件
+        run: |
+          mkdir -p files
+          need=0
+          for f in v24.config ZWRT-changes.patch hunan.m3u v24-luci.zmesh 40_dhcp.js; do
+            [ -s "files/$f" ] || need=1
+          done
+          if [ "$need" = "1" ]; then
+            echo "::group::从备份源拉取 v24 对齐包"
+            curl -fsSL --retry 3 --retry-delay 5 -o /tmp/bundle.zip "$BUNDLE_URL"
+            unzip -o /tmp/bundle.zip -d files/
+            echo "::endgroup::"
+          else
+            echo "仓库内已有对齐文件，跳过下载"
+          fi
+          ls -l files/
+          for f in v24.config ZWRT-changes.patch hunan.m3u v24-luci.zmesh 40_dhcp.js; do
+            [ -s "files/$f" ] || { echo "缺少 files/$f"; exit 1; }
+          done
+
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk \
+            gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev libz-dev lld llvm lrzsz genisoimage msmtp nano ninja-build \
+            p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig \
+            texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd >/dev/null
+          echo "依赖安装完成"
+
+      - name: 检出 ZWRT 源码并打补丁
+        run: |
+          set -e
+          REF="${{ github.event.inputs.zwrt_ref || '7de14a2' }}"
+          echo "目标基线: $REF"
+          git clone --depth 1 "$ZWRT_REPO" ZWRT
+          cd ZWRT
+          if ! git fetch --depth 1 origin "$REF" 2>/dev/null; then
+            echo "浅取 $REF 失败，改为完整克隆"
+            cd .. && rm -rf ZWRT
+            git clone "$ZWRT_REPO" ZWRT
+            cd ZWRT
+          fi
+          git checkout -q FETCH_HEAD 2>/dev/null || git checkout -q "$REF"
+          git log --oneline -1
+          git apply --verbose ../files/ZWRT-changes.patch
+          echo "补丁应用完成"
+          cp ../files/v24-luci.zmesh \
+             package/fxfall/zmesh/luci-app-zmesh/root/usr/share/rpcd/ucode/luci.zmesh
+
+      - name: 安装 feeds
+        run: |
+          cd ZWRT
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: 落地 v24 配置
+        run: |
+          set -e
+          cd ZWRT
+          # 机型强选里去掉 wireguard 用户态，保留 kmod-wireguard
+          sed -i 's#^\tselect PACKAGE_wireguard-tools#\t# SG350H 定制：不打包 WireGuard 用户态工具\n\t# select PACKAGE_wireguard-tools#' target/linux/zte/image/Config.in
+          sed -i 's#^\tselect PACKAGE_luci-proto-wireguard if PACKAGE_luci-mod-admin-full#\t# SG350H 定制：不打包 WireGuard LuCI 页面\n\t# select PACKAGE_luci-proto-wireguard if PACKAGE_luci-mod-admin-full#' target/linux/zte/image/Config.in
+
+          cp ../files/v24.config .config
+
+          set_pkg() {
+            local pkg="$1" val="$2"
+            if grep -qE "^(# )?CONFIG_PACKAGE_${pkg}[ =]" .config; then
+              sed -i "s#^\(# \)\?CONFIG_PACKAGE_${pkg}\( is not set\|=.*\)#CONFIG_PACKAGE_${pkg}=${val}#" .config
+            else
+              echo "CONFIG_PACKAGE_${pkg}=${val}" >> .config
+            fi
+          }
+          for p in luci-proto-wireguard wireguard-tools luci-app-upnp miniupnpd-nftables \
+                   luci-app-ddns ddns-scripts ddns-scripts-services cloudflared \
+                   luci-app-cloudflared luci-i18n-cloudflared-zh-cn portal-bitrate; do
+            set_pkg "$p" n
+          done
+          for p in luci-app-homeproxy luci-i18n-homeproxy-zh-cn sing-box-tiny ucode-mod-digest \
+                   kmod-wireguard libminiupnpc acme-acmesh acme-common luci-app-acme socat \
+                   ps5web node px5g-mbedtls luci-app-zmesh luci-app-zte-iptv zte-iptv-msd \
+                   zte-iptv-omcproxy; do
+            set_pkg "$p" y
+          done
+
+          mkdir -p package/base-files/files/etc \
+                   package/base-files/files/www \
+                   package/base-files/files/lib/upgrade/keep.d
+          cp ../files/hunan.m3u package/base-files/files/etc/hunan.m3u
+          cp ../files/hunan.m3u package/base-files/files/www/hunan.m3u
+
+          make defconfig
+
+          check() {
+            desc="$1"; shift
+            if "$@" >/dev/null 2>&1; then echo "OK  $desc"; else echo "FAIL $desc"; exit 1; fi
+          }
+          check "目标机型 star_sg350h"     grep -q '^CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y' .config
+          check "initramfs"               grep -q '^CONFIG_TARGET_ROOTFS_INITRAMFS=y' .config
+          check "homeproxy 已启用"         grep -q '^CONFIG_PACKAGE_luci-app-homeproxy=y' .config
+          check "sing-box-tiny 已启用"     grep -q '^CONFIG_PACKAGE_sing-box-tiny=y' .config
+          check "kmod-wireguard 保留"      grep -q '^CONFIG_PACKAGE_kmod-wireguard=y' .config
+          check "wireguard-tools 已关"     bash -c '! grep -q "^CONFIG_PACKAGE_wireguard-tools=y" .config'
+          check "luci-proto-wireguard 已关" bash -c '! grep -q "^CONFIG_PACKAGE_luci-proto-wireguard=y" .config'
+          check "UPnP 已关"                bash -c '! grep -q "^CONFIG_PACKAGE_luci-app-upnp=y" .config'
+          check "DDNS 已关"                bash -c '! grep -q "^CONFIG_PACKAGE_luci-app-ddns=y" .config'
+          check "cloudflared 已关"         bash -c '! grep -q "^CONFIG_PACKAGE_cloudflared=y" .config'
+          echo "启用包数: $(grep -c '^CONFIG_PACKAGE_[A-Za-z0-9_.+-]*=y' .config)"
+
+      - name: 缓存 dl 目录
+        uses: actions/cache@v4
+        with:
+          path: ZWRT/dl
+          key: zwrt-dl-${{ hashFiles('files/v24.config') }}
+          restore-keys: zwrt-dl-
+
+      - name: 下载源码包
+        run: |
+          cd ZWRT
+          make -j"${{ github.event.inputs.jobs || 4 }}" download || true
+
+      - name: 编译固件
+        run: |
+          cd ZWRT
+          J="${{ github.event.inputs.jobs || 4 }}"
+          if ! make -j"$J" V=s > build.log 2>&1; then
+            echo "::error::编译失败，错误摘要如下"
+            grep -nE 'Error [0-9]|error:|No rule to make' build.log | tail -40
+            tail -60 build.log
+            exit 1
+          fi
+          echo "编译完成"
+          ls -lh bin/targets/zte/zx279133/ || true
+
+      - name: 生成校验值
+        if: success()
+        run: |
+          cd ZWRT/bin/targets/zte/zx279133
+          ls -l
+          if ls *.bin >/dev/null 2>&1; then
+            sha256sum *.bin | tee sha256sums.txt
+          else
+            echo "::warning::未找到 .bin 产物"
+            exit 1
+          fi
+
+      - name: 上传日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            ZWRT/build.log
+            ZWRT/.config
+          if-no-files-found: warn
+
+      - name: 上传固件
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-v24-star_sg350h
+          path: |
+            ZWRT/bin/targets/zte/zx279133/*.bin
+            ZWRT/bin/targets/zte/zx279133/sha256sums.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 把对齐文件固化回仓库
+        if: always()
+        continue-on-error: true
+        run: |
+          set -e
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A files/
+          if git diff --cached --quiet; then
+            echo "对齐文件无变化，跳过提交"
+          else
+            git commit -m "chore: 固化 v24 对齐文件（自动）"
+            git push origin HEAD:${{ github.ref_name }}
+          fi
