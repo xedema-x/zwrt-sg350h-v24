@@ -109,36 +109,63 @@ jobs:
           cp ../files/40_dhcp.js "$TGT"
           cmp -s ../files/40_dhcp.js "$TGT" && echo "40_dhcp.js 已替换"
 
-      - name: 落地 v24 配置
+      - name: 注释机型强选的 wireguard 用户态
+        run: |
+          cd ZWRT
+          python3 - <<'PY'
+          p = 'target/linux/zte/image/Config.in'
+          s = open(p, encoding='utf-8').read()
+          s = s.replace(
+              "\tselect PACKAGE_wireguard-tools\n",
+              "\t# SG350H 定制：不打包 WireGuard 用户态工具\n\t# select PACKAGE_wireguard-tools\n")
+          s = s.replace(
+              "\tselect PACKAGE_luci-proto-wireguard if PACKAGE_luci-mod-admin-full\n",
+              "\t# SG350H 定制：不打包 WireGuard LuCI 页面\n\t# select PACKAGE_luci-proto-wireguard if PACKAGE_luci-mod-admin-full\n")
+          open(p, 'w', encoding='utf-8').write(s)
+          n = s.count('SG350H 定制')
+          print('定制标记数:', n)
+          assert n == 2, 'Config.in 定制标记数量不对，上游可能已改动'
+          PY
+
+      - name: 落地 v24 包选择与 overlay
         run: |
           set -e
           cd ZWRT
-          # 机型强选里去掉 wireguard 用户态，保留 kmod-wireguard
-          sed -i 's#^\tselect PACKAGE_wireguard-tools#\t# SG350H 定制：不打包 WireGuard 用户态工具\n\t# select PACKAGE_wireguard-tools#' target/linux/zte/image/Config.in
-          sed -i 's#^\tselect PACKAGE_luci-proto-wireguard if PACKAGE_luci-mod-admin-full#\t# SG350H 定制：不打包 WireGuard LuCI 页面\n\t# select PACKAGE_luci-proto-wireguard if PACKAGE_luci-mod-admin-full#' target/linux/zte/image/Config.in
-          grep -c 'SG350H 定制' target/linux/zte/image/Config.in
-
           cp ../files/v24.config .config
 
-          set_pkg() {
-            local pkg="$1" val="$2"
-            if grep -qE "^(# )?CONFIG_PACKAGE_${pkg}[ =]" .config; then
-              sed -i "s#^\(# \)\?CONFIG_PACKAGE_${pkg}\( is not set\|=.*\)#CONFIG_PACKAGE_${pkg}=${val}#" .config
-            else
-              echo "CONFIG_PACKAGE_${pkg}=${val}" >> .config
-            fi
-          }
-          for p in luci-proto-wireguard wireguard-tools luci-app-upnp miniupnpd-nftables \
-                   luci-app-ddns ddns-scripts ddns-scripts-services cloudflared \
-                   luci-app-cloudflared luci-i18n-cloudflared-zh-cn portal-bitrate; do
-            set_pkg "$p" n
-          done
-          for p in luci-app-homeproxy luci-i18n-homeproxy-zh-cn sing-box-tiny ucode-mod-digest \
-                   kmod-wireguard libminiupnpc acme-acmesh acme-common luci-app-acme socat \
-                   ps5web node px5g-mbedtls luci-app-zmesh luci-app-zte-iptv zte-iptv-msd \
-                   zte-iptv-omcproxy; do
-            set_pkg "$p" y
-          done
+          python3 - <<'PY'
+          import re
+
+          OFF = ('luci-proto-wireguard wireguard-tools luci-app-upnp miniupnpd-nftables '
+                 'luci-app-ddns ddns-scripts ddns-scripts-services cloudflared '
+                 'luci-app-cloudflared luci-i18n-cloudflared-zh-cn portal-bitrate').split()
+          ON = ('luci-app-homeproxy luci-i18n-homeproxy-zh-cn sing-box-tiny ucode-mod-digest '
+                'kmod-wireguard libminiupnpc acme-acmesh acme-common luci-app-acme socat '
+                'ps5web node px5g-mbedtls luci-app-zmesh luci-app-zte-iptv zte-iptv-msd '
+                'zte-iptv-omcproxy').split()
+
+          lines = open('.config', encoding='utf-8').read().splitlines()
+          idx = {}
+          for i, l in enumerate(lines):
+              m = re.match(r'(?:# )?CONFIG_PACKAGE_([A-Za-z0-9_.+-]+)(?: is not set|=)', l)
+              if m:
+                  idx[m.group(1)] = i
+
+          def setpkg(k, enable):
+              val = f'CONFIG_PACKAGE_{k}=y' if enable else f'# CONFIG_PACKAGE_{k} is not set'
+              if k in idx:
+                  lines[idx[k]] = val
+              else:
+                  lines.append(val)
+                  idx[k] = len(lines) - 1
+
+          for k in OFF:
+              setpkg(k, False)
+          for k in ON:
+              setpkg(k, True)
+          open('.config', 'w', encoding='utf-8').write('\n'.join(lines) + '\n')
+          print(f'包开关已写入：关 {len(OFF)} 项 / 开 {len(ON)} 项')
+          PY
 
           # --- overlay：IPTV 频道表 ---
           mkdir -p package/base-files/files/etc \
@@ -163,7 +190,6 @@ jobs:
           exit 0
           RC
           chmod +x package/base-files/files/etc/rc.local
-          sed -i 's/^          //' package/base-files/files/etc/rc.local
 
           # --- overlay：sysupgrade 保留清单 ---
           cat > package/base-files/files/lib/upgrade/keep.d/zwrt-custom-keep <<'KEEP'
@@ -181,7 +207,9 @@ jobs:
           /opt/ps5web/tls/
           /etc/zmesh/
           KEEP
-          sed -i 's/^          //' package/base-files/files/lib/upgrade/keep.d/zwrt-custom-keep
+
+          echo '--- rc.local ---'; cat package/base-files/files/etc/rc.local
+          echo '--- keep.d ---'; cat package/base-files/files/lib/upgrade/keep.d/zwrt-custom-keep
 
           make defconfig
 
@@ -201,7 +229,9 @@ jobs:
           check "cloudflared 已关"         bash -c '! grep -q "^CONFIG_PACKAGE_cloudflared=y" .config'
           check "m3u 已入 overlay"         test -s package/base-files/files/etc/hunan.m3u
           check "keep.d 已就位"            test -s package/base-files/files/lib/upgrade/keep.d/zwrt-custom-keep
+
           echo "启用包数: $(grep -c '^CONFIG_PACKAGE_[A-Za-z0-9_.+-]*=y' .config)"
+          cp .config ../final.config
 
       - name: 缓存 dl 目录
         uses: actions/cache@v4
@@ -248,6 +278,7 @@ jobs:
           path: |
             ZWRT/build.log
             ZWRT/.config
+            final.config
           if-no-files-found: warn
 
       - name: 上传固件
