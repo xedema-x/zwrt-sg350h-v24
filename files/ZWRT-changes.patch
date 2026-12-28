@@ -1,0 +1,2285 @@
+diff --git a/feeds.conf.default b/feeds.conf.default
+index 14880ec..6d95be9 100644
+--- a/feeds.conf.default
++++ b/feeds.conf.default
+@@ -2,3 +2,4 @@ src-git packages https://github.com/immortalwrt/packages.git^3f37537ae8f410bd300
+ src-git luci https://github.com/fxfall/luci.git^f912581d5a20b29a852572510c97b9ea853e8d51
+ src-git routing https://github.com/openwrt/routing.git^bfe1c696846e6c5bf69df97d155f639879cf9729
+ src-git telephony https://github.com/openwrt/telephony.git^c58ec5a6703966dcccb53d0919698c8aba3a9ef5
++src-git kms https://github.com/gaoderby/luci-app-kms.git
+diff --git a/package/fxfall/zmesh/luci-app-zmesh/htdocs/luci-static/resources/view/zmesh/nodes.js b/package/fxfall/zmesh/luci-app-zmesh/htdocs/luci-static/resources/view/zmesh/nodes.js
+index 4b0e096..b267d9e 100644
+--- a/package/fxfall/zmesh/luci-app-zmesh/htdocs/luci-static/resources/view/zmesh/nodes.js
++++ b/package/fxfall/zmesh/luci-app-zmesh/htdocs/luci-static/resources/view/zmesh/nodes.js
+@@ -20,6 +20,10 @@ function normBandKey(r) {
+ 	return raw;
+ }
+ 
++function telemetryVal(r, key, text) {
++	return (r && r[key] === false) ? _('Not reported') : text;
++}
++
+ return view.extend({
+ 	load: function() {
+ 		api.ensureCss();
+@@ -39,6 +43,9 @@ return view.extend({
+ 		var self = this;
+ 		var curOv = ov || {};
+ 		var isTp = (node.proto === 'tplink-easymesh');
++		/* Stock ZTE OEM agents now accept CMDU 0x8006 channel/TX power
++		 * and vendor 0x21 panel LED commands via zte_oem.exec_action. */
++		var noDispatch = false;
+ 		var radios = Array.isArray(node.radios) ? node.radios : [];
+ 		if (!radios.length)
+ 			return;
+@@ -50,7 +57,8 @@ return view.extend({
+ 			var bandLabel = (b === '5gh') ? _('5G High') : ((r.subband === '5gl') ? _('5G Low') : (b === '2g' ? '2.4G' : b.toUpperCase()));
+ 			var curLevel = curOv[k + '_power_level'] || (isTp ? (r.power_level || '') : '');
+ 			var curDbm = (!isTp && curOv[k + '_txpower']) ? String(curOv[k + '_txpower']) : '';
+-			var livePwr = r.txpower_label ? r.txpower_label : ((r.txpower && Number(r.txpower) > 0) ? (r.txpower + ' dBm') : _('Auto'));
++			var livePwr = (r.txpower_reported === false) ? _('Not reported') :
++			(r.txpower_label ? r.txpower_label : ((r.txpower && Number(r.txpower) > 0) ? (r.txpower + ' dBm') : _('Auto')));
+ 
+ 			var lvSel = E('select', { 'class': 'zmesh-select' }, [
+ 				E('option', { 'value': '', 'selected': !curLevel ? 'selected' : null }, isTp ? _('Default (Device High TX Power)') : _('Default (Follow Auto)')),
+@@ -75,11 +83,17 @@ return view.extend({
+ 				});
+ 			}
+ 
++			if (noDispatch) {
++				lvSel.setAttribute('disabled', 'disabled');
++				if (dbmIn)
++					dbmIn.setAttribute('disabled', 'disabled');
++			}
+ 			bandControls[k] = { lv: lvSel, dbm: dbmIn };
+ 			return E('div', { 'class': 'zmesh-node-card', 'style': 'margin-top:8px;' }, [
+ 				E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;gap:8px;' }, [
+ 					E('strong', {}, bandLabel + (' ' + _('Band'))),
+-					E('span', { 'class': 'zmesh-sub' }, (_('Current:') + ' ') + livePwr + (r.channel ? ((' ' + _('· Ch') + ' ') + r.channel) : ''))
++					E('span', { 'class': 'zmesh-sub' }, (_('Current:') + ' ') + livePwr +
++						(r.channel ? ((' ' + _('· Ch') + ' ') + telemetryVal(r, 'channel_reported', r.channel)) : ''))
+ 				]),
+ 				E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('TX Power Level')), lvSel ]),
+ 				dbmIn ? E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Custom TX Power (dBm)')), dbmIn ]) : ''
+@@ -92,6 +106,8 @@ return view.extend({
+ 			'type': 'button',
+ 			'class': 'btn zmesh-btn zmesh-btn-primary',
+ 			'click': function() {
++				if (noDispatch)
++					return;
+ 				errEl.style.display = 'none';
+ 				var payload = {
+ 					node_id: node.node_id,
+@@ -128,11 +144,16 @@ return view.extend({
+ 					errEl.style.display = '';
+ 				});
+ 			}
+-		}, _('Apply Adjustment'));
++		}, noDispatch ? _('Remote dispatch unsupported') : _('Apply Adjustment'));
++		if (noDispatch)
++			saveBtn.setAttribute('disabled', 'disabled');
+ 
+ 		ui.showModal((_('Signal Tuning —') + ' ') + (node.alias || node.hostname || node.node_id), [
+ 			E('div', { 'class': 'zmesh-modal' }, [
+ 				errEl,
++				noDispatch ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
++					E('span', {}, _('This node model does not accept remote radio settings. Channel, bandwidth and TX power are read-only; local values are not sent to the device.'))
++				]) : '',
+ 				E('div', { 'class': 'zmesh-sub', 'style': 'margin-bottom:6px;' },
+ 					_('Adjust TX power per band for this node. Lowering power in overlapping areas can improve roaming handoff across cross-vendor nodes.')),
+ 				E('div', {}, radioBlocks),
+@@ -148,8 +169,10 @@ return view.extend({
+ 		var self = this;
+ 		var curOv = ov || {};
+ 		var is1905 = (node.proto === 'zte-1905' || node.proto === 'tplink-easymesh' || node.proto === 'easymesh');
++		var isZte = (node.proto === 'zte-1905');
+ 		var isTp = (node.proto === 'tplink-easymesh');
+ 		var isExtAp = (node.proto === 'ext-ap');
++		var noDispatch = false;
+ 		var radios = Array.isArray(node.radios) ? node.radios : [];
+ 		var aliasOnly = !!(isExtAp || !radios.length);
+ 
+@@ -195,7 +218,8 @@ return view.extend({
+ 			});
+ 			var htSel = E('select', { 'class': 'zmesh-select' }, htOpts);
+ 
+-			var pwrDefTxt = r.txpower_label ? r.txpower_label : ((r.txpower && Number(r.txpower) > 0) ? (r.txpower + ' dBm') : _('Auto Power'));
++			var pwrDefTxt = (r.txpower_reported === false) ? _('Not reported') :
++			(r.txpower_label ? r.txpower_label : ((r.txpower && Number(r.txpower) > 0) ? (r.txpower + ' dBm') : _('Auto Power')));
+ 			var curLv = curOv[k + '_power_level'] || (isTp ? (r.power_level || '') : '');
+ 			var pwrLvSel = isTp ? E('select', { 'class': 'zmesh-select' }, [
+ 				E('option', { 'value': '', 'selected': !curLv ? 'selected' : null }, _('Default (') + pwrDefTxt + ')'),
+@@ -206,12 +230,27 @@ return view.extend({
+ 			var pwrIn = !isTp ? E('input', { 'class': 'zmesh-input', 'type': 'number', 'min': '1', 'max': '30', 'value': curOv[k + '_txpower'] ? String(curOv[k + '_txpower']) : '', 'placeholder': _('Leave empty for default (') + pwrDefTxt + ')' }) : null;
+ 			var biIn = E('input', { 'class': 'zmesh-input', 'type': 'number', 'min': '40', 'max': '1000', 'value': curOv[k + '_beacon_int'] ? String(curOv[k + '_beacon_int']) : '', 'placeholder': _('Leave empty to follow global (default 100 ms)') });
+ 
++			/* Stock ZTE OEM agents ignore bandwidth in CMDU 0x8006:
++			 * keep the dropdown read-only instead of faking success. */
++			if (isZte) {
++				htSel.setAttribute('disabled', 'disabled');
++				htSel.setAttribute('title', _('Remote dispatch unsupported'));
++			}
++			if (noDispatch) {
++				[ disChk, chSel, htSel, pwrIn, pwrLvSel, biIn ].forEach(function(el) {
++					if (el)
++						el.setAttribute('disabled', 'disabled');
++				});
++			}
+ 			bandControls[k] = { dis: disChk, ch: chSel, ht: htSel, pwr: pwrIn, lv: pwrLvSel, bi: biIn };
+ 			return E('div', { 'class': 'zmesh-node-card', 'style': 'margin-top:8px;' }, [
+ 				E('strong', {}, bandLabel + (' ' + _('Band'))),
+ 				!is1905 ? E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Disable Radio Band')), disChk ]) : '',
+ 				E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Channel')), chSel ]),
+-				(!is1905 || isTp || node.proto === 'zte-1905') ? E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Channel Width')), htSel ]) : '',
++				(!is1905 || isTp || isZte) ? E('div', { 'class': 'zmesh-row' }, [
++					E('label', {}, _('Channel Width') + (isZte ? (' (' + _('Remote dispatch unsupported') + ')') : '')),
++					htSel
++				]) : '',
+ 				isTp
+ 					? E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('Signal Strength')), pwrLvSel ])
+ 					: E('div', { 'class': 'zmesh-row' }, [ E('label', {}, _('TX Power (1~30 dBm)')), pwrIn ]),
+@@ -228,14 +267,15 @@ return view.extend({
+ 				var payload = {
+ 					node_id: node.node_id,
+ 					alias: aliasIn.value,
+-					alias_only: aliasOnly
++					alias_only: aliasOnly || noDispatch
+ 				};
+-				if (!aliasOnly) {
++				if (!aliasOnly && !noDispatch) {
+ 					payload.ssid_override = ssidOvIn.value;
+ 					Object.keys(bandControls).forEach(function(k) {
+ 						payload[k + '_disabled'] = bandControls[k].dis.checked;
+ 						payload[k + '_channel'] = bandControls[k].ch.value;
+-						payload[k + '_htmode'] = bandControls[k].ht.value;
++						if (!isZte)
++							payload[k + '_htmode'] = bandControls[k].ht.value;
+ 						if (bandControls[k].lv) {
+ 							payload[k + '_power_level'] = bandControls[k].lv.value;
+ 							payload[k + '_txpower'] = '';
+@@ -254,7 +294,9 @@ return view.extend({
+ 						return;
+ 					}
+ 					ui.hideModal();
+-					ui.addTimeLimitedNotification(null, E('p', {}, aliasOnly ? _('Node room alias saved') : _('Node settings saved and synced')), 3000, 'notice');
++					var syncMsg = (aliasOnly || noDispatch) ? _('Node room alias saved') :
++						((res && res.remote_dispatched > 0) ? _('Node settings sent, awaiting device confirmation') : _('Node settings saved and synced'));
++					ui.addTimeLimitedNotification(null, E('p', {}, syncMsg), 3000, 'notice');
+ 					self.reloadView(container);
+ 				}).catch(function(err) {
+ 					saveModalBtn.removeAttribute('disabled');
+@@ -262,13 +304,16 @@ return view.extend({
+ 					errEl.style.display = '';
+ 				});
+ 			}
+-		}, aliasOnly ? _('Save Alias') : _('Save & Dispatch'));
++		}, (aliasOnly || noDispatch) ? _('Save Alias') : _('Save & Dispatch'));
+ 
+ 		var modalTitle = isExtAp ? (_('Edit Node Alias —') + ' ') : (_('Node Settings —') + ' ');
+ 
+ 		ui.showModal(modalTitle + (node.alias || node.hostname || node.node_id), [
+ 			E('div', { 'class': 'zmesh-modal' }, [
+ 				errEl,
++				noDispatch ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
++					E('span', {}, _('This node model does not accept remote radio settings. Channel, bandwidth and TX power are read-only; local values are not sent to the device.'))
++				]) : '',
+ 				E('div', { 'class': 'zmesh-form' }, [
+ 					E('div', { 'class': 'zmesh-row' }, [
+ 						E('label', {}, _('Node Name / Location Alias')),
+@@ -570,8 +615,12 @@ return view.extend({
+ 				badges.push(api.pill(txTone, txText));
+ 			}
+ 
+-			var detailLine = '';
+-			if (n.role === 'master') {
++		var noTelemetry = (n.radios || []).some(function(r) {
++			return r.channel_reported === false || r.bw_reported === false || r.txpower_reported === false;
++		});
++
++		var detailLine = '';
++		if (n.role === 'master') {
+ 				detailLine = _('Wired Controller Mode (local Wi-Fi excluded from Mesh)');
+ 			} else if (isExtAp && (!n.radios || !n.radios.length)) {
+ 				detailLine = _('Third-party Wired AP') +
+@@ -580,9 +629,13 @@ return view.extend({
+ 				detailLine = (n.radios || []).map(function(r) {
+ 					var bKey = normBandKey(r);
+ 					var bTag = (bKey === '5gh') ? '5G-H' : ((r.subband === '5gl') ? '5G-L' : (bKey === '2g' ? '2.4G' : bKey.toUpperCase()));
+-					var utilStr = (r.chan_util_pct && Number(r.chan_util_pct) > 0) ? (' · ' + _('Load') + ' ' + r.chan_util_pct + '%') : '';
+-					var pwrStr = r.txpower_label ? _(r.txpower_label) : ((r.txpower && Number(r.txpower) > 0) ? (r.txpower + 'dBm') : _('Auto Power'));
+-					return bTag + ': ' + (r.disabled ? _('Disabled') : ('CH ' + r.channel + ' · ' + r.htmode + ' · ' + pwrStr + utilStr));
++					var utilStr = (r.chan_util_pct !== undefined && r.chan_util_pct !== null && r.chan_util_pct !== '')
++					? (' · ' + _('Load') + ' ' + Number(r.chan_util_pct) + '%') : '';
++				var pwrStr = r.txpower_label ? _(r.txpower_label) : ((r.txpower && Number(r.txpower) > 0) ? (r.txpower + 'dBm') : _('Auto Power'));
++				var chTxt = telemetryVal(r, 'channel_reported', 'CH ' + r.channel);
++				var bwTxt = telemetryVal(r, 'bw_reported', r.htmode);
++				var pwrTxt = telemetryVal(r, 'txpower_reported', pwrStr);
++				return bTag + ': ' + (r.disabled ? _('Disabled') : (chTxt + ' · ' + bwTxt + ' · ' + pwrTxt + utilStr));
+ 				}).join('  |  ') || _('Waiting for wireless radio capability report...');
+ 			}
+ 
+@@ -728,7 +781,10 @@ return view.extend({
+ 					ledStatus ]),
+ 				portStrip,
+ 				fttrMetaLine ? E('div', { 'class': 'zmesh-sub', 'style': 'font-family:var(--zmesh-mono);' }, [ String(fttrMetaLine) ]) : '',
+-				E('div', { 'style': 'font-size:12.2px;font-family:var(--zmesh-mono);' }, [ String(detailLine) ]),
++				E('div', {
++				'style': 'font-size:12.2px;font-family:var(--zmesh-mono);',
++				'title': noTelemetry ? _('The node does not report its current channel, bandwidth or TX power in its 1905 messages; those fields are marked as not reported instead of showing guessed values.') : null
++			}, [ String(detailLine) ]),
+ 				E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;margin-top:4px;' }, actions)
+ 			]);
+ 		});
+diff --git a/package/fxfall/zmesh/luci-app-zmesh/po/templates/zmesh.pot b/package/fxfall/zmesh/luci-app-zmesh/po/templates/zmesh.pot
+index 87ac311..bef1094 100644
+--- a/package/fxfall/zmesh/luci-app-zmesh/po/templates/zmesh.pot
++++ b/package/fxfall/zmesh/luci-app-zmesh/po/templates/zmesh.pot
+@@ -1121,6 +1121,9 @@ msgstr ""
+ msgid "Node settings saved and synced"
+ msgstr ""
+ 
++msgid "Node settings sent, awaiting device confirmation"
++msgstr ""
++
+ msgid "Save & Dispatch"
+ msgstr ""
+ 
+@@ -1903,3 +1906,15 @@ msgstr ""
+ 
+ msgid "Settings saved. Reboot required for mt7915e WOE offload change to take effect."
+ msgstr ""
++
++msgid "Not reported"
++msgstr ""
++
++msgid "The node does not report its current channel, bandwidth or TX power in its 1905 messages; those fields are marked as not reported instead of showing guessed values."
++msgstr ""
++
++msgid "This node model does not accept remote radio settings. Channel, bandwidth and TX power are read-only; local values are not sent to the device."
++msgstr ""
++
++msgid "Remote dispatch unsupported"
++msgstr ""
+diff --git a/package/fxfall/zmesh/luci-app-zmesh/po/zh_Hans/zmesh.po b/package/fxfall/zmesh/luci-app-zmesh/po/zh_Hans/zmesh.po
+index edfbcf4..934f05d 100644
+--- a/package/fxfall/zmesh/luci-app-zmesh/po/zh_Hans/zmesh.po
++++ b/package/fxfall/zmesh/luci-app-zmesh/po/zh_Hans/zmesh.po
+@@ -1129,6 +1129,9 @@ msgstr "节点房间别名已保存"
+ msgid "Node settings saved and synced"
+ msgstr "节点配置已保存并同步生效"
+ 
++msgid "Node settings sent, awaiting device confirmation"
++msgstr "节点配置已下发，等待设备确认"
++
+ msgid "Save & Dispatch"
+ msgstr "保存并下发"
+ 
+@@ -2007,3 +2010,15 @@ msgstr "NPU 零 CPU 无线硬件卸载（已修改，待重启生效）"
+ 
+ msgid "Settings saved. Reboot required for mt7915e WOE offload change to take effect."
+ msgstr "高级配置已保存。mt7915e WOE 硬件卸载开关变更需重启后生效。"
++
++msgid "Not reported"
++msgstr "未上报"
++
++msgid "The node does not report its current channel, bandwidth or TX power in its 1905 messages; those fields are marked as not reported instead of showing guessed values."
++msgstr "该节点的 1905 报文未上报当前工作信道、带宽与发射功率，这几项显示为「未上报」，不再用推测值冒充真实配置。"
++
++msgid "This node model does not accept remote radio settings. Channel, bandwidth and TX power are read-only; local values are not sent to the device."
++msgstr "该型号节点不支持远程下发无线设置。信道、带宽与发射功率为只读，本地设置不会下发到设备。"
++
++msgid "Remote dispatch unsupported"
++msgstr "不支持远程下发"
+diff --git a/package/fxfall/zmesh/luci-app-zmesh/root/usr/share/rpcd/ucode/luci.zmesh b/package/fxfall/zmesh/luci-app-zmesh/root/usr/share/rpcd/ucode/luci.zmesh
+index da34290..c9a1b8a 100644
+--- a/package/fxfall/zmesh/luci-app-zmesh/root/usr/share/rpcd/ucode/luci.zmesh
++++ b/package/fxfall/zmesh/luci-app-zmesh/root/usr/share/rpcd/ucode/luci.zmesh
+@@ -1386,15 +1386,26 @@ function normalize_client_band(raw_band, conn_type) {
+ 	return length('' + (raw_band ?? '')) > 0 ? ('' + raw_band) : '5G';
+ }
+ 
+-function normalize_radio_band(raw_band) {
++function normalize_radio_band(raw_band, raw_channel) {
+ 	const b = lc(trim('' + (raw_band ?? '')));
++	const ch = +(raw_channel || 0);
++	/* A real operating channel is authoritative: heuristics in
++	 * zmesh_1905.c can mislabel a 2.4G radio as 5G. */
++	if (ch > 0) {
++		if (ch <= 14 && b != '2g' && b != '2.4g' && b != '2.4ghz')
++			return '2g';
++		if (ch >= 36 && ch < 181 && b != '5g' && b != '5ghz' && b != '5gl' && b != '5gh')
++			return '5g';
++		if (ch >= 181 && b != '6g' && b != '6ghz')
++			return '6g';
++	}
+ 	if (b == '6g' || b == '6ghz')
+ 		return '6g';
+ 	if (b == '5g' || b == '5ghz' || b == '5gl' || b == '5gh')
+ 		return '5g';
+ 	if (b == '2.4g' || b == '2g' || b == '2.4ghz')
+ 		return '2g';
+-	return '5g';
++	return (ch > 0 && ch <= 14) ? '2g' : ((ch >= 181) ? '6g' : '5g');
+ }
+ 
+ function infer_htmode_from_bw(bw_mhz, band_key) {
+@@ -1419,7 +1430,7 @@ function infer_bw_from_htmode(htmode, band_key) {
+ 	return (band_key == '2g') ? 40 : 80;
+ }
+ 
+-function normalize_remote_radios(raw_radios, norm_proto, ov, is_online_node) {
++function normalize_remote_radios(raw_radios, norm_proto, ov, is_online_node, ssh_ok) {
+ 	const is_tp = (norm_proto == 'tplink-easymesh');
+ 	const is_tp_or_oem = (norm_proto == 'tplink-easymesh' || norm_proto == 'zte-1905');
+ 	const src = (type(raw_radios) == 'array') ? raw_radios : [];
+@@ -1427,14 +1438,14 @@ function normalize_remote_radios(raw_radios, norm_proto, ov, is_online_node) {
+ 	if (length(src) > 0) {
+ 		let count_5g = 0;
+ 		for (let rad in src) {
+-			if (type(rad) == 'object' && normalize_radio_band(rad.band) == '5g')
++			if (type(rad) == 'object' && normalize_radio_band(rad.band, rad.channel) == '5g')
+ 				count_5g++;
+ 		}
+ 		const out = [];
+ 		for (let rad in src) {
+ 			if (type(rad) != 'object')
+ 				continue;
+-			const band_key = normalize_radio_band(rad.band);
++			const band_key = normalize_radio_band(rad.band, rad.channel);
+ 			const ch_raw = (rad.channel != null && length(trim('' + rad.channel)) > 0 && trim('' + rad.channel) != '0')
+ 				? trim('' + rad.channel) : '';
+ 			const ch_num = +(ch_raw || 0);
+@@ -1450,6 +1461,19 @@ function normalize_remote_radios(raw_radios, norm_proto, ov, is_online_node) {
+ 			const bw_mhz = (raw_bw > 0) ? raw_bw : infer_bw_from_htmode(htmode, band_key);
+ 			const is_eht = (index(uc(htmode), 'EHT') == 0);
+ 
++		/* Mark which of channel / bandwidth / TX power were actually
++		 * reported by the node. Stock ZTE OEM agents never send an
++		 * Operating Channel Report (0x8F): the daemon synthesises
++		 * bw_mhz from the 0x85 capability opclass list and fills an
++		 * htmode placeholder with fill_radio_htmode(), so neither is a
++		 * measured value. For those nodes the whole telemetry triplet
++		 * must be shown as "not reported" regardless of the fallbacks. */
++		/* When the controller collected live iw dev / WLANBase data over SSH,
++		 * ZTE OEM radios do report real channel, bandwidth and power level. */
++		const ch_reported = (ssh_ok || norm_proto != 'zte-1905') && length(ch_raw) > 0;
++		const bw_reported = (ssh_ok || norm_proto != 'zte-1905') &&
++			(raw_bw > 0 && length(trim('' + (rad.htmode ?? ''))) > 0);
++
+ 			const live_pwr = (rad.txpower != null && +rad.txpower > 0) ? +rad.txpower : 0;
+ 			const txpower = live_pwr > 0 ? live_pwr : (is_tp ? 0 : +(ov[`${ov_k}_txpower`] || 0));
+ 			const power_level = lc(trim('' + (rad.power_level || ov[`${ov_k}_power_level`] || '')));
+@@ -1489,6 +1513,11 @@ function normalize_remote_radios(raw_radios, norm_proto, ov, is_online_node) {
+ 				txpower_label: txpower_label,
+ 				chan_util_pct: +(rad.chan_util_pct || 0),
+ 				sta_count: +(rad.sta_count || 0),
++				channel_reported: ch_reported,
++				bw_reported: bw_reported,
++				txpower_reported: (ssh_ok || norm_proto != 'zte-1905') &&
++					(live_pwr > 0 || length(trim('' + (rad.txpower_label ?? ''))) > 0 ||
++					 (!!ssh_ok && length(trim('' + (rad.power_level ?? ''))) > 0)),
+ 				disabled: (rad.disabled != null) ? !!rad.disabled : (ov[`${ov_k}_disabled`] == '1'),
+ 				supported_channels: (type(rad.supported_channels) == 'array' && length(rad.supported_channels) > 0) ? rad.supported_channels : def_ch,
+ 				supported_htmodes: (type(rad.supported_htmodes) == 'array' && length(rad.supported_htmodes) > 0) ? rad.supported_htmodes : def_ht
+@@ -1515,6 +1544,9 @@ function normalize_remote_radios(raw_radios, norm_proto, ov, is_online_node) {
+ 				txpower_label: (p2 > 0) ? '' : power_level_label(lv2),
+ 				chan_util_pct: 0,
+ 				sta_count: 0,
++				channel_reported: false,
++				bw_reported: false,
++				txpower_reported: false,
+ 				disabled: ov.band_2g_disabled == '1',
+ 				supported_channels: [ 'auto', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13' ],
+ 				supported_htmodes: is_tp_or_oem ? [ 'auto', 'HE40', 'HE20' ] : [ 'HE40', 'HT40', 'HE20', 'HT20' ]
+@@ -1530,6 +1562,9 @@ function normalize_remote_radios(raw_radios, norm_proto, ov, is_online_node) {
+ 				txpower_label: (p5 > 0) ? '' : power_level_label(lv5),
+ 				chan_util_pct: 0,
+ 				sta_count: 0,
++				channel_reported: false,
++				bw_reported: false,
++				txpower_reported: false,
+ 				disabled: ov.band_5g_disabled == '1',
+ 				supported_channels: is_tp_or_oem
+ 					? [ 'auto', '36', '40', '44', '48', '52', '56', '60', '64', '149', '153', '157', '161', '165' ]
+@@ -1773,7 +1808,7 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
+ 			model = host;
+ 
+ 		const norm_proto = normalize_proto(r.proto_id || r.proto || ov.proto);
+-		const r_radios = normalize_remote_radios(r.radios, norm_proto, ov, is_online_node);
++		const r_radios = normalize_remote_radios(r.radios, norm_proto, ov, is_online_node, !!r.ssh_telemetry);
+ 		const r_ports = (type(r.ports) == 'array') ? r.ports : [];
+ 		const raw_caps = (type(r.capabilities) == 'object') ? r.capabilities : {};
+ 		const is_tp_node = (norm_proto == 'tplink-easymesh' || lc('' + (r.vendor || '')) == 'tp-link');
+@@ -1824,6 +1859,7 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
+ 			need_re_pair: !!r.need_re_pair,
+ 			tx_status: r.tx_status || (is_online_node ? 'synced' : 'offline'),
+ 			ssh_managed: !!r.ssh_managed,
++			ssh_telemetry: !!r.ssh_telemetry,
+ 			backhaul_type: item.norm_bh,
+ 			backhaul_port: bh_port ? uc(bh_port) : '',
+ 			link_port_shared: !!(length(bh_port) > 0 && (port_node_count[bh_port] || 0) > 1),
+@@ -2590,6 +2626,8 @@ const methods = {
+ 				woe_offload: opt_bool(g, 'fast_roam_offload', 'woe_offload', true),
+ 				woe: woe_status(),
+ 				market_sign: g.market_sign || '8000',
++				zte_acd: opt_bool(g, 'zte_acd', null, true),
++				zte_identity: opt_bool(g, 'zte_identity', null, true),
+ 				mesh_v2: g.mesh_v2 == '1',
+ 				acl_mode: (g.acl_mode in [ 'deny', 'allow' ]) ? g.acl_mode : 'disabled',
+ 				acl_macs: acl_macs,
+@@ -3324,6 +3362,10 @@ const methods = {
+ 			}
+ 			const woe_st = (p.woe_hw_offload != null) ? woe_apply(!!p.woe_hw_offload) : woe_status();
+ 			uci.set('zmesh', 'global', 'market_sign', msign);
++			if (p.zte_acd != null)
++				uci.set('zmesh', 'global', 'zte_acd', p.zte_acd ? '1' : '0');
++			if (p.zte_identity != null)
++				uci.set('zmesh', 'global', 'zte_identity', p.zte_identity ? '1' : '0');
+ 			uci.set('zmesh', 'global', 'mesh_v2', p.mesh_v2 ? '1' : '0');
+ 			if (p.wps_gate_1905 != null)
+ 				uci.set('zmesh', 'global', 'wps_gate_1905', p.wps_gate_1905 ? '1' : '0');
+diff --git a/package/fxfall/zmesh/zmesh/Makefile b/package/fxfall/zmesh/zmesh/Makefile
+index 57c7a1d..42c2a84 100644
+--- a/package/fxfall/zmesh/zmesh/Makefile
++++ b/package/fxfall/zmesh/zmesh/Makefile
+@@ -194,6 +194,7 @@ DAEMON_SRCS := \
+ 	$(PKG_BUILD_DIR)/src/daemon/zmeshd_datapath.c \
+ 	$(PKG_BUILD_DIR)/src/daemon/zmeshd_local_hapd.c \
+ 	$(PKG_BUILD_DIR)/src/daemon/zmeshd_roam.c \
++	$(PKG_BUILD_DIR)/src/daemon/zmeshd_ssh_probe.c \
+ 	$(PKG_BUILD_DIR)/src/daemon/zmeshd_main.c
+ 
+ DYN_MODS := easymesh tplink_tpds zte_oem zml2 zmesh_ext owrt_ubus aimesh
+@@ -241,12 +242,14 @@ define Package/zmeshd/install
+ 	$(INSTALL_DIR) $(1)/usr/sbin \
+ 		$(1)/usr/libexec/zmesh/hooks.d/roam.d \
+ 		$(1)/etc/config \
++		$(1)/etc/zmesh \
+ 		$(1)/etc/init.d \
+ 		$(1)/etc/hotplug.d/button \
+ 		$(1)/etc/uci-defaults \
+ 		$(1)/lib/upgrade/keep.d
+ 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/zmeshd $(1)/usr/sbin/zmeshd
+ 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/zmesh-upgrade $(1)/usr/sbin/zmesh-upgrade
++	$(INSTALL_CONF) ./files/zte_node_ed25519 $(1)/etc/zmesh/zte_node_ed25519
+ 	$(INSTALL_CONF) ./files/zmesh.config $(1)/etc/config/zmesh
+ 	$(INSTALL_BIN) ./files/zmeshd.init $(1)/etc/init.d/zmeshd
+ 	$(INSTALL_BIN) ./files/50-zmesh-wps $(1)/etc/hotplug.d/button/50-zmesh-wps
+diff --git a/package/fxfall/zmesh/zmesh/files/zmesh.config b/package/fxfall/zmesh/zmesh/files/zmesh.config
+index bb8b10f..f9cb8e7 100644
+--- a/package/fxfall/zmesh/zmesh/files/zmesh.config
++++ b/package/fxfall/zmesh/zmesh/files/zmesh.config
+@@ -26,7 +26,9 @@ config zmesh 'global'
+ 	option iot_ssid 'ZMesh-IoT'
+ 	option iot_key ''
+ 	option wifi5_compat '0'
+-	option zte_acd '0'
++	option zte_acd '1'
++	option zte_identity '1'
++	option market_sign '8000'
+ 	option led_enabled '1'
+ 	option band_steering '1'
+ 	option roam_11k '1'
+diff --git a/package/fxfall/zmesh/zmesh/files/zmeshd.init b/package/fxfall/zmesh/zmesh/files/zmeshd.init
+index 8a11fd3..83de338 100644
+--- a/package/fxfall/zmesh/zmesh/files/zmeshd.init
++++ b/package/fxfall/zmesh/zmesh/files/zmeshd.init
+@@ -21,7 +21,7 @@ generate_json_config() {
+ 	local roam_hysteresis roam_cooldown roam_auto_steer roam_force fast_roam_offload
+ 	local wps_gate_1905 fttr_auto_enroll
+ 	local ssid_5g psk_5g enc_5g ssid_5gh psk_5gh enc_5gh
+-	local essid_suffix hidden wifi5_compat beacon_interval zte_acd
++	local essid_suffix hidden wifi5_compat beacon_interval zte_acd zte_identity market_sign
+ 	local guest_enabled guest_ssid guest_key iot_enabled iot_ssid iot_key acl_mode
+ 
+ 	config_get role global role 'controller'
+@@ -68,7 +68,9 @@ generate_json_config() {
+ 	config_get_bool hidden global hidden 0
+ 	config_get_bool wifi5_compat global wifi5_compat 0
+ 	# Stock ZTE agents: M2 Manufacturer = theirs, so they run ACD queries
+-	config_get_bool zte_acd global zte_acd 0
++	config_get_bool zte_acd global zte_acd 1
++	config_get_bool zte_identity global zte_identity 1
++	config_get market_sign global market_sign '8000'
+ 	config_get beacon_interval global beacon_interval '100'
+ 	case "$beacon_interval" in ''|*[!0-9]*) beacon_interval=100 ;; esac
+ 	config_get_bool guest_enabled global guest_enabled 0
+@@ -168,6 +170,8 @@ generate_json_config() {
+   "hidden": $hidden,
+   "wifi5_compat": $wifi5_compat,
+   "zte_acd": $zte_acd,
++  "zte_identity": $zte_identity,
++  "market_sign": "$(json_escape "$market_sign")",
+   "beacon_interval": $beacon_interval,
+   "guest_ssid": "$(json_escape "$guest_ssid")",
+   "guest_key": "$(json_escape "$guest_key")",
+diff --git a/package/fxfall/zmesh/zmesh/include/zmesh_1905.h b/package/fxfall/zmesh/zmesh/include/zmesh_1905.h
+index d8b3fba..78374f6 100644
+--- a/package/fxfall/zmesh/zmesh/include/zmesh_1905.h
++++ b/package/fxfall/zmesh/zmesh/include/zmesh_1905.h
+@@ -37,12 +37,15 @@ extern "C" {
+ #define ZMESH_CMDU_AP_CAP_QUERY         0x8001U
+ #define ZMESH_CMDU_AP_CAP_REPORT        0x8002U
+ #define ZMESH_CMDU_MAP_POLICY_CFG_REQ   0x8003U
++#define ZMESH_CMDU_CHANNEL_SEL_REQ      0x8006U
++#define ZMESH_CMDU_CHANNEL_SEL_RESP     0x8007U
+ #define ZMESH_CMDU_AP_METRICS_QUERY     0x800BU
+ #define ZMESH_CMDU_AP_METRICS_RESP      0x800CU
+ #define ZMESH_CMDU_ASSOC_STA_METRICS_Q  0x800DU
+ #define ZMESH_CMDU_ASSOC_STA_METRICS_R  0x800EU
+ #define ZMESH_CMDU_CLIENT_STEER_REQ     0x8014U
+ #define ZMESH_CMDU_CLIENT_STEER_BTM     0x8015U
++#define ZMESH_CMDU_CLIENT_ASSOC_CTRL    0x8016U
+ #define ZMESH_CMDU_HIGHER_LAYER_DATA    0x8018U
+ 
+ /* IEEE 1905.1 / Multi-AP TLV Types */
+@@ -61,17 +64,25 @@ extern "C" {
+ #define ZMESH_TLV_AP_RADIO_ID           0x82U
+ #define ZMESH_TLV_AP_OPER_BSS           0x83U
+ #define ZMESH_TLV_ASSOC_CLIENTS         0x84U
++#define ZMESH_TLV_MAP_CHANNEL_PREF      0x6CU
++#define ZMESH_TLV_MAP_TX_POWER_LIMIT    0x6DU
+ #define ZMESH_TLV_AP_RADIO_BASIC_CAPS   0x85U
+ #define ZMESH_TLV_METRIC_RPT_POLICY     0x8AU
+ #define ZMESH_TLV_CLIENT_ASSOC_EVENT    0x92U
+ #define ZMESH_TLV_AP_METRIC_QUERY       0x93U
+ #define ZMESH_TLV_AP_METRICS            0x94U
++/* WFA Multi-AP R2 / ZTE OEM TLV IDs for 0x8006 Channel Selection Request */
++#define ZTE_TLV_MAP_CHANNEL_PREFERENCE  0x8BU
++#define ZTE_TLV_MAP_TX_POWER_LIMIT      0x8DU
++#define ZTE_TLV_MAP_CHANNEL_SEL_RESP    0x8EU
+ #define ZMESH_TLV_STA_MAC_ADDR          0x95U
+ #define ZMESH_TLV_ASSOC_STA_LINK_METRIC 0x96U
+ #define ZMESH_TLV_STEERING_REQ          0x9BU
++#define ZMESH_TLV_CLIENT_ASSOC_CTRL     0x9DU
+ #define ZMESH_TLV_STEERING_BTM_RPT      0x9EU
+-#define ZMESH_TLV_EXT_ASSOC_STA_METRIC  0xA2U
++#define ZMESH_TLV_ASSOC_STA_TRAFFIC_STATS 0xA2U
+ #define ZMESH_TLV_MULTIAP_PROFILE       0xB3U
++#define ZMESH_TLV_EXT_ASSOC_STA_METRIC  0xC8U
+ 
+ /* Sentinel for invalid / unavailable RSSI or RCPI (FG-ZRM-13, M3-R1) */
+ #define ZMESH_RSSI_INVALID              ((int8_t)-127)
+@@ -368,7 +379,7 @@ zmesh_err_t zmesh_1905_build_ctrl_topo_resp_tlvs(uint8_t *tlv_buf, size_t tlv_ca
+ 						 size_t local_client_count,
+ 						 const struct zmesh_ext_caps_msg *opt_ext);
+ 
+-/* M3: 7-Platform RSSI/RCPI Sanitization & Multi-AP 0x8003/0x800B/0x800D/0xA2 Telemetry */
++/* M3: 7-Platform RSSI/RCPI Sanitization & Multi-AP 0x8003/0x800B/0x800D/0xC8 Telemetry */
+ int8_t      zmesh_rcpi_to_dbm(uint8_t rcpi);
+ int8_t      zmesh_sanitize_rssi_dbm(int raw_dbm, int offset_db);
+ bool        zmesh_1905_parse_sta_link_metrics(const uint8_t *val, size_t len,
+@@ -409,6 +420,15 @@ zmesh_err_t zmesh_ext_verify_cmdu(const uint8_t *cmdu_buf, size_t cmdu_len,
+ 				  const uint8_t *psk, size_t psk_len,
+ 				  uint32_t last_seen_seq, uint32_t *new_seq_out);
+ 
++/* ZTE OEM DevIdenExt vendor TLV (00:19:C6 02 00 09, sub 0x40/0x41) */
++size_t zmesh_1905_build_zte_identity_tlv(uint8_t *buf, size_t cap,
++					 const uint8_t al_mac[6],
++					 const char *model, const char *market_sign);
++zmesh_err_t zmesh_1905_append_zte_identity(uint8_t *buf, size_t cap,
++					   size_t *inout_len,
++					   const uint8_t al_mac[6],
++					   const char *model, const char *market_sign);
++
+ /* IEEE 1905.1 Topology Query builder & standard Topology Response TLV extractor */
+ zmesh_err_t zmesh_1905_build_topo_query(uint8_t *buf, size_t cap, size_t *out_len,
+ 					uint16_t mid);
+diff --git a/package/fxfall/zmesh/zmesh/include/zmesh_ir.h b/package/fxfall/zmesh/zmesh/include/zmesh_ir.h
+index 9eedbb3..761700d 100644
+--- a/package/fxfall/zmesh/zmesh/include/zmesh_ir.h
++++ b/package/fxfall/zmesh/zmesh/include/zmesh_ir.h
+@@ -106,6 +106,7 @@ struct zmesh_radio_ir {
+ 	uint8_t         chan_util_pct;
+ 	bool            disabled;
+ 	bool            present;
++	bool            ssh_bw_valid;   /* bw_mhz/htmode came from SSH telemetry, not 1905 fallback */
+ 	uint16_t        sta_count;
+ 	uint32_t        nr_hash;
+ 	zmesh_dialect_t dialect;
+@@ -140,6 +141,7 @@ struct zmesh_node_ir {
+ 	int8_t                light_state; /* -1=unknown, 0=off, 1=on */
+ 	uint16_t              caps_mask;
+ 	bool                  ssh_managed;
++	bool                  ssh_telemetry_ok; /* live iw dev / WLANBase data via SSH */
+ 	bool                  online;
+ 	uint64_t              last_seen_ms;
+ 	uint32_t              rx_packets;
+@@ -206,10 +208,12 @@ struct zmesh_action_ir {
+ 	zmesh_action_kind_t             kind;
+ 	uint8_t                         band;            /* 0=2.4G, 1=5G, 2=6G */
+ 	uint8_t                         channel;         /* 0=auto */
++	bool                            channel_set;     /* true only when RPC carried "channel" */
+ 	char                            htmode[16];      /* "auto", "HE20", "HE40", "HE80", "HE160" */
+ 	char                            power_level[16]; /* "high", "middle", "low", "0", "1", "2" */
+ 	int8_t                          txpower_dbm;
+ 	bool                            disabled;
++	bool                            disabled_set; /* true only when RPC carried "disabled" */
+ 	uint8_t                         sta_mac[6];
+ 	uint8_t                         src_bssid[6];
+ 	uint8_t                         target_bssid[6];
+diff --git a/package/fxfall/zmesh/zmesh/src/common/zmesh_1905.c b/package/fxfall/zmesh/zmesh/src/common/zmesh_1905.c
+index a073d7e..b729575 100644
+--- a/package/fxfall/zmesh/zmesh/src/common/zmesh_1905.c
++++ b/package/fxfall/zmesh/zmesh/src/common/zmesh_1905.c
+@@ -698,6 +698,117 @@ zmesh_err_t zmesh_ext_verify_cmdu(const uint8_t *cmdu_buf, size_t cmdu_len,
+ 
+ /* ---------------- Standard 1905.1 / EasyMesh R2 Builders ---------------- */
+ 
++/*
++ * ZTE OEM Device Identity Extension (OUI 00:19:C6, ver 0x02, sub 0x00,
++ * class 0x09): sub-TLV 0x40 carries a 128-byte "ZWRT<ALMAC>" ID string
++ * followed by length-prefixed model / vendor / market_sign attributes;
++ * sub-TLV 0x41 carries the 3-byte device version. Stock ZTE agents look
++ * for this extension in periodic 0x0000 discovery before entering
++ * zero-touch pairing, so it must be present on hybrid controllers.
++ */
++size_t zmesh_1905_build_zte_identity_tlv(uint8_t *buf, size_t cap,
++					 const uint8_t al_mac[6],
++					 const char *model, const char *market_sign)
++{
++	static const uint8_t oui[3] = { 0x00U, 0x19U, 0xC6U };
++	uint8_t vbuf[256];
++	size_t voff, sub40_hdr, sub40_start, mlen, slen, n;
++
++	if (!buf || cap < 3U + 6U || !al_mac)
++		return 0U;
++
++	if (!model || !model[0])
++		model = "ZXSLC SR1010";
++	if (!market_sign || !market_sign[0])
++		market_sign = "8000";
++	mlen = strlen(model);
++	if (mlen > 48U)
++		mlen = 48U;
++	slen = strlen(market_sign);
++	if (slen > 15U)
++		slen = 15U;
++
++	memcpy(vbuf, oui, 3U);
++	vbuf[3U] = 0x02U;
++	vbuf[4U] = 0x00U;
++	vbuf[5U] = 0x09U;
++	voff = 6U;
++
++	sub40_hdr = voff;
++	vbuf[voff++] = 0x40U;
++	voff += 2U; /* BE16 sub-length filled below */
++	sub40_start = voff;
++	memset(vbuf + voff, 0, 128U);
++	n = (size_t)snprintf((char *)(vbuf + voff), 64U,
++			     "ZWRT%02X%02X%02X%02X%02X%02X",
++			     al_mac[0], al_mac[1], al_mac[2],
++			     al_mac[3], al_mac[4], al_mac[5]);
++	if (n > 63U)
++		n = 63U;
++	(void)n;
++	voff += 128U;
++
++	vbuf[voff++] = 0x00U; /* str[0]: "" */
++	vbuf[voff++] = (uint8_t)mlen;
++	memcpy(vbuf + voff, model, mlen);
++	voff += mlen;
++	vbuf[voff++] = 3U; /* str[2]: "ZTE" */
++	memcpy(vbuf + voff, "ZTE", 3U);
++	voff += 3U;
++	vbuf[voff++] = (uint8_t)slen;
++	memcpy(vbuf + voff, market_sign, slen);
++	voff += slen;
++	vbuf[voff++] = 0x00U; /* str[4]: "" */
++	put_be32(vbuf + voff, 0x00000080U);
++	voff += 4U;
++	put_be16(vbuf + sub40_hdr + 1U, (uint16_t)(voff - sub40_start));
++
++	vbuf[voff++] = 0x41U; /* sub-TLV 0x41: DeviceVersion */
++	put_be16(vbuf + voff, 3U);
++	voff += 2U;
++	vbuf[voff++] = 0x03U;
++	vbuf[voff++] = 0x03U;
++	vbuf[voff++] = 0x03U;
++
++	/* Returns the complete Vendor Specific TLV *value* (OUI + body).
++	 * Caller writes it with zmesh_cmdu_put_vendor_tlv() — never pass
++	 * buf == vbuf, which would overwrite the OUI in place. */
++	memcpy(buf, vbuf, voff);
++	return voff;
++}
++
++zmesh_err_t zmesh_1905_append_zte_identity(uint8_t *buf, size_t cap,
++					   size_t *inout_len,
++					   const uint8_t al_mac[6],
++					   const char *model, const char *market_sign)
++{
++	struct zmesh_cmdu_writer w;
++	uint8_t vbuf[256];
++	size_t vlen, body_len;
++
++	if (!buf || !inout_len || !al_mac || *inout_len < ZMESH_1905_HDR_LEN + 3U)
++		return ZMESH_ERR_INVAL;
++	/* Strip the trailing End-Of-Message TLV before appending. */
++	if (buf[*inout_len - 3U] != ZMESH_TLV_EOM ||
++	    buf[*inout_len - 2U] != 0U || buf[*inout_len - 1U] != 0U)
++		return ZMESH_ERR_PARSE;
++
++	vlen = zmesh_1905_build_zte_identity_tlv(vbuf, sizeof(vbuf), al_mac,
++						 model, market_sign);
++	if (vlen <= 6U)
++		return ZMESH_ERR_NOSPC;
++	body_len = vlen - 3U; /* OUI prefix is added by zmesh_cmdu_put_vendor_tlv */
++
++	w.buf = buf;
++	w.cap = cap;
++	w.len = *inout_len - 3U;
++	w.overflow = false;
++	if (zmesh_cmdu_put_vendor_tlv(&w, vbuf, vbuf + 3U,
++				      (uint16_t)body_len) != ZMESH_OK)
++		return ZMESH_ERR_NOSPC;
++	return zmesh_cmdu_finish(&w, inout_len);
++}
++
+ zmesh_err_t zmesh_1905_build_discovery(uint8_t *buf, size_t cap, size_t *out_len,
+ 				       uint16_t mid, const uint8_t al_mac[6],
+ 				       const uint8_t if_mac[6],
+@@ -878,17 +989,21 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
+ 				if (pos + mlen > t->len)
+ 					break;
+ 				if (mtype >= 0x0100U && mtype <= 0x010FU) {
+-					uint8_t det_band = 1U;
++					uint8_t det_band = 0U;
++					bool det_band_valid = false;
+ 					uint8_t det_ch = 0U;
+ 					uint16_t det_bw = 0U;
+ 					struct zmesh_radio_ir *r = NULL;
+ 					uint8_t ri;
+ 
+-					if (mtype <= 0x0101U || mtype == 0x0103U)
++					if (mtype <= 0x0101U || mtype == 0x0103U) {
+ 						det_band = 0U;
+-					else if (mtype == 0x0102U || mtype == 0x0104U ||
+-						 mtype == 0x0105U)
++						det_band_valid = true;
++					} else if (mtype == 0x0102U || mtype == 0x0104U ||
++						   mtype == 0x0105U) {
+ 						det_band = 1U;
++						det_band_valid = true;
++					}
+ 					if (mlen >= 10U) {
+ 						uint8_t bw_code = t->val[pos + 7U];
+ 						det_ch = t->val[pos + 8U];
+@@ -897,8 +1012,11 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
+ 						else if (bw_code == 2U) det_bw = 80U;
+ 						else if (bw_code == 3U || bw_code == 4U) det_bw = 160U;
+ 						else if (bw_code >= 5U) det_bw = 320U;
+-						if (det_ch > 0U && det_band != 2U)
+-							det_band = (det_ch <= 14U) ? 0U : 1U;
++						if (det_ch > 0U) {
++							det_band = (det_ch <= 14U) ? 0U :
++								((det_ch >= 181U) ? 2U : 1U);
++							det_band_valid = true;
++						}
+ 					}
+ 					/* Match canonical RUID (exact or LAA/multi-VAP base MAC) */
+ 					for (ri = 0U; ri < node->radio_count && ri < ZMESH_MAX_RADIOS; ++ri) {
+@@ -918,10 +1036,12 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
+ 						}
+ 					}
+ 					if (!r && !has_oper_bss) {
+-						for (ri = 0U; ri < node->radio_count && ri < ZMESH_MAX_RADIOS; ++ri) {
+-							if (node->radios[ri].band == det_band) {
+-								r = &node->radios[ri];
+-								break;
++						if (det_band_valid) {
++							for (ri = 0U; ri < node->radio_count && ri < ZMESH_MAX_RADIOS; ++ri) {
++								if (node->radios[ri].band == det_band) {
++									r = &node->radios[ri];
++									break;
++								}
+ 							}
+ 						}
+ 						if (!r)
+@@ -929,7 +1049,14 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
+ 					}
+ 					if (r) {
+ 						r->present = true;
+-						r->band = det_band;
++						/* Real operating channel wins over the media-type
++						 * hint; never overwrite a 2.4G channel with a
++						 * guessed 5G band. */
++						if (r->channel > 0U)
++							r->band = (r->channel <= 14U) ? 0U :
++								((r->channel >= 181U) ? 2U : 1U);
++						else if (det_band_valid)
++							r->band = det_band;
+ 						if (mlen >= 10U) {
+ 							if (zmesh_mac_is_zero(r->bssid) &&
+ 							    (t->val[pos + 6U] & 0xF0U) == 0U &&
+@@ -1015,12 +1142,18 @@ void zmesh_1905_extract_topo_tlvs(const struct zmesh_tlv_index *tlvs,
+ 						r->txpower = txp;
+ 					pos += nno;
+ 				}
+-				if (has_6g)
+-					r->band = 2U;
+-				else if (has_5g)
+-					r->band = 1U;
+-				else if (has_2g)
+-					r->band = 0U;
++				/* Capability opclasses are not the operating band:
++				 * only use them as a last-resort hint when no real
++				 * channel is known, and never let has_5g override
++				 * has_2g (ZTE agents advertise both opclass sets). */
++				if (r->channel == 0U) {
++					if (has_2g)
++						r->band = 0U;
++					else if (has_6g)
++						r->band = 2U;
++					else if (has_5g)
++						r->band = 1U;
++				}
+ 				if (r->bw_mhz == 0U && max_bw > 0U)
+ 					r->bw_mhz = max_bw;
+ 				if (!r->htmode[0] && r->bw_mhz > 0U)
+@@ -1100,7 +1233,9 @@ bool zmesh_1905_parse_sta_link_metrics(const uint8_t *val, size_t len,
+ 	if (!val || !out || len < 7U)
+ 		return false;
+ 	nbss = val[6];
+-	if (nbss == 0U || len < 26U)
++	if (nbss == 0U || len < 7U + (size_t)nbss * 19U)
++		return false;
++	if (zmesh_mac_is_zero(val) || !zmesh_is_verified_unicast_bssid(val + 7U))
+ 		return false;
+ 
+ 	memset(out, 0, sizeof(*out));
+@@ -2618,15 +2753,26 @@ int8_t zmesh_rcpi_to_dbm(uint8_t rcpi)
+ 	return zmesh_sanitize_rssi_dbm(dbm, 0);
+ }
+ 
++/*
++ * Standard EasyMesh R2 TLV 0xC8 (Associated STA Extended Link Metrics, Multi-AP 17.2.62):
++ *   6B STA MAC + 1B num_bssid + N * (6B BSSID + 4B LastDataDLRate + 4B LastDataULRate + 8B Util)
++ * Rejects non-matching lengths (e.g. 34B TLV 0xA2 Associated STA Traffic Stats) and bogus BSSIDs.
++ */
+ bool zmesh_1905_parse_ext_sta_link_metrics(const uint8_t *val, size_t len,
+ 					   uint8_t sta_mac_out[6],
+ 					   uint8_t bssid_out[6],
+ 					   uint16_t *dl_mbps_out,
+ 					   uint16_t *ul_mbps_out)
+ {
++	uint8_t nbss;
+ 	uint32_t dl_kbps, ul_kbps, dl_m, ul_m;
+ 
+-	if (!val || len < 7U || val[6] == 0U || len < 29U)
++	if (!val || len < 29U)
++		return false;
++	nbss = val[6];
++	if (nbss == 0U || len != 7U + (size_t)nbss * 22U)
++		return false;
++	if (zmesh_mac_is_zero(val) || !zmesh_is_verified_unicast_bssid(val + 7U))
+ 		return false;
+ 	if (sta_mac_out)
+ 		memcpy(sta_mac_out, val, 6U);
+diff --git a/package/fxfall/zmesh/zmesh/src/daemon/zmeshd_main.c b/package/fxfall/zmesh/zmesh/src/daemon/zmeshd_main.c
+index 525582a..c951518 100644
+--- a/package/fxfall/zmesh/zmesh/src/daemon/zmeshd_main.c
++++ b/package/fxfall/zmesh/zmesh/src/daemon/zmeshd_main.c
+@@ -17,6 +17,7 @@
+ #include "zmeshd_local_hapd.h"
+ #include "zmeshd_net.h"
+ #include "zmeshd_roam.h"
++#include "zmeshd_ssh_probe.h"
+ 
+ #include <arpa/inet.h>
+ #include <dirent.h>
+@@ -127,6 +128,7 @@ struct zmeshd_state {
+ 	struct zmeshd_roam_engine  roam;
+ 	struct zmeshd_roam_cfg     roam_cfg;
+ 	struct zmesh_wsc_session   wsc_sess;
++	struct zmesh_ssh_probe     ssh_probe;
+ 	char                       sock_path[160];
+ 	char                       conf_path[160];
+ 	char                       mod_dir[160];
+@@ -201,12 +203,15 @@ struct zmeshd_state {
+ 		bool                   hidden;
+ 		uint8_t                acl_policy;
+ 		/*
+-		 * zte_acd (default off): stock ZTE agents get the multi-BSS M2
+-		 * with their own M1 Manufacturer, which starts their ACD
+-		 * vendor queries, and answers to those. Off: neither, every
+-		 * agent gets the single-TLV M2 and ACD queries are ignored.
++		 * zte_acd: stock ZTE agents get the multi-BSS M2 with their own
++		 * M1 Manufacturer, which starts their ACD vendor queries, and
++		 * answers to those. Off: every agent gets the single-TLV M2 and
++		 * ACD queries are ignored.
+ 		 */
+ 		bool                   zte_acd;
++		/* ZTE DevIdenExt (00:19:C6 02 00 09) on periodic 0x0000 discovery */
++		bool                   zte_identity;
++		char                   market_sign[16];
+ 	} fh_cfg;
+ 	uint8_t                    m2_tlv_buf[2560];
+ 	struct zmesh_intent_ir     m2_intents[ZMESH_HOST_BSS_MAX];
+@@ -236,6 +241,8 @@ static void on_signal(int sig)
+ {
+ 	if (sig == SIGHUP)
+ 		g_reload = 1;
++	else if (sig == SIGCHLD)
++		(void)0; /* Interrupt poll() so main loop reaps exited children immediately */
+ 	else
+ 		g_stop = 1;
+ }
+@@ -490,6 +497,12 @@ static void load_fronthaul_config(struct zmeshd_state *st, const char *buf)
+ 		st->fh_cfg.hidden = bv;
+ 	st->fh.wifi5_compat = (json_get_bool(buf, "wifi5_compat", &bv) && bv);
+ 	st->fh_cfg.zte_acd = (json_get_bool(buf, "zte_acd", &bv) && bv);
++	st->fh_cfg.zte_identity = !(json_get_bool(buf, "zte_identity", &bv) && !bv);
++	if (json_get_str(buf, "market_sign", s, sizeof(s)))
++		(void)snprintf(st->fh_cfg.market_sign, sizeof(st->fh_cfg.market_sign),
++			       "%.15s", s[0] ? s : "8000");
++	else
++		(void)snprintf(st->fh_cfg.market_sign, sizeof(st->fh_cfg.market_sign), "8000");
+ 	st->fh.beacon_int_ms = 100U;
+ 	if (json_get_int(buf, "beacon_interval", &iv) && iv >= 20 && iv <= 1000)
+ 		st->fh.beacon_int_ms = (uint16_t)iv;
+@@ -598,7 +611,9 @@ static bool load_json_config(struct zmeshd_state *st, const char *conf_path)
+ 		if (strcmp(s, "agent") == 0)
+ 			st->role = ZMESH_ROLE_AGENT;
+ 		else if (strcmp(s, "auto") == 0)
+-			st->role = ZMESH_ROLE_AUTO;
++			/* AUTO has no separate state machine: act as controller so
++			 * 1905 topology/client discovery and telemetry stay active. */
++			st->role = ZMESH_ROLE_CONTROLLER;
+ 		else
+ 			st->role = ZMESH_ROLE_CONTROLLER;
+ 	}
+@@ -783,12 +798,16 @@ static size_t decode_hex(const char *hex, uint8_t *out, size_t out_cap)
+ 
+ static void send_topo_query_to(struct zmeshd_state *st, const uint8_t dst_mac[6])
+ {
+-	uint8_t buf[128];
++	uint8_t buf[512];
+ 	size_t len = 0U;
+ 
+ 	if (!st || !st->net.l2_active || !dst_mac)
+ 		return;
+ 	if (zmesh_1905_build_topo_query(buf, sizeof(buf), &len, ++st->mid_seq) == ZMESH_OK) {
++		if (st->fh_cfg.zte_identity)
++			(void)zmesh_1905_append_zte_identity(
++				buf, sizeof(buf), &len, st->net.local_mac,
++				"ZXSLC SR1010", st->fh_cfg.market_sign);
+ 		(void)zmeshd_net_send_l2(&st->net, dst_mac, ZMESH_ETH_P_1905, buf, len);
+ 	}
+ }
+@@ -801,6 +820,7 @@ static bool is_generic_model_name(const char *m)
+ 		return true;
+ 	if (strncmp(m, "EasyMesh-", 9U) == 0 ||
+ 	    strncmp(m, "agent:", 6U) == 0 ||
++	    strncmp(m, "ZTE-OEM-v", 9U) == 0 ||
+ 	    strcmp(m, "ZMesh-Ext-v1") == 0)
+ 		return true;
+ 	len = strlen(m);
+@@ -1033,6 +1053,95 @@ static bool can_override_node_proto(const struct zmeshd_state *st,
+ 	       proto_specificity_tier(&st->ir, dst->proto_id);
+ }
+ 
++/* ZTE OEM encodes the band in the ASCII RUID itself: "MAP24G" for 2.4G
++ * and "MAP5GL" for 5G.  Confirmed on real ZX279133 agents against WSC M1
++ * rf=0x01/0x02 and the PDCN / PDCN_5G SSIDs.  This is an explicit on-wire
++ * label, not a capability list, so it outranks every inferred hint.
++ * Returns false without touching any band unless every radio is labelled. */
++static bool oem_ruid_bands(struct zmesh_node_ir *nd)
++{
++	uint8_t r, five = 0U;
++
++	for (r = 0U; r < nd->radio_count; ++r) {
++		const uint8_t *u = nd->radios[r].ruid;
++
++		if (u[0] != 'M' || u[1] != 'A' || u[2] != 'P')
++			return false;
++		if (u[3] == '2' && u[4] == '4')
++			continue;
++		if (u[3] == '5') {
++			five++;
++			continue;
++		}
++		return false;
++	}
++	if (five == 0U || five == nd->radio_count)
++		return false;
++	for (r = 0U; r < nd->radio_count; ++r)
++		nd->radios[r].band = (nd->radios[r].ruid[3] == '5') ? 1U : 0U;
++	return true;
++}
++
++static void fixup_oem_radio_bands(struct zmeshd_state *st,
++				  struct zmesh_node_ir *nd)
++{
++	uint8_t r, i, five_g = 0U, highest = 0U;
++
++	if (!st || !nd || strcmp(nd->proto_id, "zte_oem") != 0)
++		return;
++	if (nd->radio_count < 2U || nd->radio_count > ZMESH_MAX_RADIOS)
++		return;
++	/* 0) Explicit ASCII RUID labels (MAP24G / MAP5GL) are authoritative
++	 * unconditionally.  They are emitted by the ZTE agent itself and must
++	 * never be gated on channel == 0: once a node reports a real operating
++	 * channel, zmesh_1905.c heuristics can mislabel its 2.4G radio as 5G
++	 * and the explicit label would otherwise never get a chance to fix it. */
++	if (oem_ruid_bands(nd))
++		return;
++	/* Only a real operating channel counts as authoritative data.  With
++	 * channel == 0 the band is never trustworthy: 0 is just the struct
++	 * default (2.4G) and 1/2 are guessed from capability lists by
++	 * zmesh_1905.c (Device Information default 5G, Basic Caps has_5g).
++	 * Both produced "all 2.4G" and "all 5G" on real ZTE OEM nodes. */
++	for (r = 0U; r < nd->radio_count; ++r) {
++		if (nd->radios[r].channel > 0U)
++			return;
++	}
++	/* 1) Fronthaul 5G BSS names (e.g. PDCN_5G) are the strongest hint. */
++	for (r = 0U; r < nd->radio_count; ++r) {
++		for (i = 0U; i < st->fh.band[1].bss_count &&
++			     i < ZMESH_HOST_BSS_MAX; ++i) {
++			const char *s = st->fh.band[1].bss[i].ssid;
++
++			if (s[0] && nd->radios[r].ssid[0] &&
++			    strcmp(nd->radios[r].ssid, s) == 0) {
++				nd->radios[r].band = 1U;
++				five_g++;
++				break;
++			}
++		}
++	}
++	if (five_g != 0U && five_g < nd->radio_count) {
++		for (r = 0U; r < nd->radio_count; ++r)
++			if (nd->radios[r].band != 1U)
++				nd->radios[r].band = 0U;
++		return;
++	}
++	/* 2) Identical SSIDs and no usable RUID: OEM agents are dual-band,
++	 * with the 5G radio on the AL MAC + 1 BSSID (MAP24G = AL MAC,
++	 * MAP5GL = AL MAC+1, verified on all three nodes). */
++	for (r = 0U; r < nd->radio_count; ++r)
++		nd->radios[r].band = 0U;
++	for (r = 1U; r < nd->radio_count; ++r) {
++		if (!zmesh_mac_is_zero(nd->radios[r].bssid) &&
++		    (zmesh_mac_is_zero(nd->radios[highest].bssid) ||
++		     memcmp(nd->radios[r].bssid,
++			    nd->radios[highest].bssid, 6U) > 0))
++			highest = r;
++	}
++	nd->radios[highest].band = 1U;
++}
++
+ static int upsert_node_idx(struct zmeshd_state *st,
+ 			   const struct zmesh_node_ir *in,
+ 			   bool *is_new_out)
+@@ -1124,13 +1233,25 @@ static int upsert_node_idx(struct zmeshd_state *st,
+ 				if (!dr && dst->radio_count < ZMESH_MAX_RADIOS) {
+ 					dr = &dst->radios[dst->radio_count++];
+ 					*dr = *sr;
+-					if (dr->band == 0U && dr->channel > 14U)
++					if (dr->channel > 0U)
++						dr->band = (dr->channel <= 14U) ? 0U :
++							((dr->channel >= 181U) ? 2U : 1U);
++					else if (dr->band == 0U && dr->channel > 14U)
+ 						dr->band = 1U;
+ 					continue;
+ 				}
+ 				if (dr) {
+ 					dr->present = true;
+-					if (sr->band != 0U || dr->channel <= 14U)
++					if (sr->channel > 0U)
++						dr->channel = sr->channel;
++					/* The real operating channel is a hard criterion:
++					 * 1..14 => 2.4G, 36..180 => 5G, >=181 => 6G.
++					 * Never let sr->band != 0 (often a heuristic guess
++					 * from 0x03/0x85) override a 2.4G channel. */
++					if (dr->channel > 0U)
++						dr->band = (dr->channel <= 14U) ? 0U :
++							((dr->channel >= 181U) ? 2U : 1U);
++					else
+ 						dr->band = sr->band;
+ 					if (!zmesh_mac_is_zero(sr->ruid))
+ 						memcpy(dr->ruid, sr->ruid, 6U);
+@@ -1139,14 +1260,15 @@ static int upsert_node_idx(struct zmeshd_state *st,
+ 						if (sr->bssid_verified)
+ 							dr->bssid_verified = true;
+ 					}
+-					if (sr->channel > 0U)
+-						dr->channel = sr->channel;
+-					if (dr->band == 0U && dr->channel > 14U)
+-						dr->band = 1U;
+-					if (sr->bw_mhz > 0U)
+-						dr->bw_mhz = sr->bw_mhz;
+-					if (sr->htmode[0])
+-						(void)snprintf(dr->htmode, sizeof(dr->htmode), "%s", sr->htmode);
++					/* SSH telemetry carries the real channel width;
++					 * 1905 frames only carry a fallback guess and must
++					 * not clobber a verified SSH value. */
++					if (!dr->ssh_bw_valid) {
++						if (sr->bw_mhz > 0U)
++							dr->bw_mhz = sr->bw_mhz;
++						if (sr->htmode[0])
++							(void)snprintf(dr->htmode, sizeof(dr->htmode), "%s", sr->htmode);
++					}
+ 					if (sr->txpower != 0)
+ 						dr->txpower = sr->txpower;
+ 					if (sr->power_level[0])
+@@ -1166,11 +1288,15 @@ static int upsert_node_idx(struct zmeshd_state *st,
+ 			for (p = 0U; p < in->port_count && p < ZMESH_MAX_PORTS; ++p)
+ 				dst->ports[p] = in->ports[p];
+ 		}
++		/* Re-apply after every merge: the loop above copies sr->band
++		 * (usually 0) whenever channel <= 14, which wipes our hint. */
++		fixup_oem_radio_bands(st, dst);
+ 		return idx;
+ 	}
+ 	if (st->node_count >= ZMESH_MAX_NODES)
+ 		return -1;
+ 	st->nodes[st->node_count] = *in;
++	fixup_oem_radio_bands(st, &st->nodes[st->node_count]);
+ 	st->nodes[st->node_count].online = true;
+ 	st->nodes[st->node_count].rx_packets = 1U;
+ 	st->nodes[st->node_count].last_seen_ms = zmesh_mono_ms();
+@@ -1186,16 +1312,19 @@ static void reap_roam_hooks(struct zmeshd_state *st)
+ {
+ 	size_t i;
+ 	int status = 0;
++	pid_t r;
+ 
+ 	if (!st)
+ 		return;
+-	for (i = 0U; i < ZMESH_MAX_HOOK_PROCS; ++i) {
+-		pid_t p = st->hook_pids[i];
+-		pid_t r;
+-		if (p <= 0)
+-			continue;
+-		r = waitpid(p, &status, WNOHANG);
+-		if (r == p || (r < 0 && errno == ECHILD))
++	/* Reap all exited children (roam.d hooks and async sync-local-wifi) */
++	while ((r = waitpid(-1, &status, WNOHANG)) > 0) {
++		for (i = 0U; i < ZMESH_MAX_HOOK_PROCS; ++i) {
++			if (st->hook_pids[i] == r)
++				st->hook_pids[i] = 0;
++		}
++	}
++	if (r < 0 && errno == ECHILD) {
++		for (i = 0U; i < ZMESH_MAX_HOOK_PROCS; ++i)
+ 			st->hook_pids[i] = 0;
+ 	}
+ }
+@@ -1533,10 +1662,44 @@ static void handle_logical_sta_roam(struct zmeshd_state *st,
+ 		st->roam_hooks_ran += (uint64_t)hooks;
+ }
+ 
++static bool node_has_verified_radio_bssids(const struct zmesh_node_ir *nd)
++{
++	uint8_t r;
++
++	if (!nd)
++		return false;
++	for (r = 0U; r < nd->radio_count && r < ZMESH_MAX_RADIOS; ++r) {
++		const struct zmesh_radio_ir *rd = &nd->radios[r];
++		if ((rd->bssid_verified && zmesh_is_verified_unicast_bssid(rd->bssid)) ||
++		    zmesh_is_verified_unicast_bssid(rd->bssid) ||
++		    zmesh_is_verified_unicast_bssid(rd->ruid))
++			return true;
++	}
++	return false;
++}
++
++static bool node_matches_radio_bssid(const struct zmesh_node_ir *nd,
++				     const uint8_t bssid[6])
++{
++	uint8_t r;
++
++	if (!nd || !bssid || zmesh_mac_is_zero(bssid))
++		return false;
++	for (r = 0U; r < nd->radio_count && r < ZMESH_MAX_RADIOS; ++r) {
++		const struct zmesh_radio_ir *rd = &nd->radios[r];
++		if ((!zmesh_mac_is_zero(rd->bssid) && memcmp(rd->bssid, bssid, 6U) == 0) ||
++		    (!zmesh_mac_is_zero(rd->ruid) && memcmp(rd->ruid, bssid, 6U) == 0))
++			return true;
++	}
++	return false;
++}
++
++ZMESH_NOINLINE
+ static void host_report_client(void *host_ctx, const uint8_t node_al[6],
+ 			       const struct zmesh_client_ir *cli)
+ {
+ 	struct zmeshd_state *st = (struct zmeshd_state *)host_ctx;
++	struct zmesh_client_ir clean_cli;
+ 	int idx;
+ 	size_t k;
+ 	uint8_t c, cnt;
+@@ -1556,11 +1719,26 @@ static void host_report_client(void *host_ctx, const uint8_t node_al[6],
+ 	if (idx < 0)
+ 		return;
+ 
++	clean_cli = *cli;
++	cli = &clean_cli;
+ 	now_ms = zmesh_mono_ms();
+ 	is_oem = (cli->source_bit & (ZMESH_CLI_SRC_OEM_WIFI | ZMESH_CLI_SRC_OEM_WIRED)) != 0U;
+ 	is_wired = ((cli->source_bit & ZMESH_CLI_SRC_OEM_WIRED) != 0U) ||
+ 		   (strcmp(cli->conn_type, "wired") == 0);
+ 
++	/* Drop bogus/unverified wireless BSSIDs before updating roam state or client table */
++	if (!is_wired && !zmesh_mac_is_zero(clean_cli.bssid)) {
++		if (!zmesh_is_verified_unicast_bssid(clean_cli.bssid)) {
++			memset(clean_cli.bssid, 0, 6U);
++			st->roam.unknown_bssid_dropped++;
++		} else if (clean_cli.source_bit == ZMESH_CLI_SRC_1905_METRICS &&
++			   node_has_verified_radio_bssids(&st->nodes[idx]) &&
++			   !node_matches_radio_bssid(&st->nodes[idx], clean_cli.bssid)) {
++			memset(clean_cli.bssid, 0, 6U);
++			st->roam.unknown_bssid_dropped++;
++		}
++	}
++
+ 	/* Cross-node ghost STA preemption (FG-ZRM-02, M1-T5) */
+ 	if (!is_wired) {
+ 		for (k = 0U; k < st->node_count; ++k) {
+@@ -1654,11 +1832,17 @@ static void host_report_client(void *host_ctx, const uint8_t node_al[6],
+ 						st->nodes[idx].rssi_offset_db, cli,
+ 						st->roam_cfg.roam_rssi_2g,
+ 						st->roam_cfg.roam_rssi_5g, now_ms);
++		bool has_valid_rssi = (cli->signal_dbm != 0 &&
++				       zmesh_sanitize_rssi_dbm((int)cli->signal_dbm,
++							       (int)st->nodes[idx].rssi_offset_db) !=
++					       ZMESH_RSSI_INVALID);
+ 		bool same_node_band_roam = (!is_wired &&
+ 					    !(tr && tr->is_mlo_active) &&
+-					    !zmesh_mac_is_zero(dst->bssid) &&
+-					    !zmesh_mac_is_zero(cli->bssid) &&
+-					    memcmp(dst->bssid, cli->bssid, 6U) != 0);
++					    zmesh_is_verified_unicast_bssid(dst->bssid) &&
++					    zmesh_is_verified_unicast_bssid(cli->bssid) &&
++					    memcmp(dst->bssid, cli->bssid, 6U) != 0 &&
++					    (cli->source_bit != ZMESH_CLI_SRC_1905_METRICS ||
++					     has_valid_rssi));
+ 		uint8_t old_bss_local[6];
+ 
+ 		if (same_node_band_roam)
+@@ -3203,24 +3387,135 @@ static void parse_sta_link_metrics_tlvs(struct zmeshd_state *st, int idx,
+ 		} else if (t->type == ZMESH_TLV_EXT_ASSOC_STA_METRIC) {
+ 			uint8_t smac[6], bmac[6];
+ 			uint16_t dlm = 0U, ulm = 0U;
++			uint8_t c, cnt;
+ 			if (!zmesh_1905_parse_ext_sta_link_metrics(t->val, t->len,
+ 								   smac, bmac, &dlm, &ulm))
+ 				continue;
+-			memset(&cli, 0, sizeof(cli));
+-			memcpy(cli.mac, smac, 6U);
+-			memcpy(cli.bssid, bmac, 6U);
+-			(void)snprintf(cli.conn_type, sizeof(cli.conn_type), "wifi");
+-			cli.tx_mbps = dlm;
+-			cli.rx_mbps = ulm;
+-			cli.source_bit = ZMESH_CLI_SRC_1905_METRICS;
+-			bname = resolve_band_for_bssid(&st->nodes[idx], cli.bssid);
+-			if (bname[0])
+-				(void)snprintf(cli.band, sizeof(cli.band), "%s", bname);
+-			host_report_client(st, st->nodes[idx].al_mac, &cli);
++			/*
++			 * TLV 0xC8 carries DL/UL rates only (no RSSI). Update rates in-place
++			 * on already-tracked STAs without altering BSSID or triggering roam.
++			 */
++			if (node_has_verified_radio_bssids(&st->nodes[idx]) &&
++			    !node_matches_radio_bssid(&st->nodes[idx], bmac)) {
++				st->roam.unknown_bssid_dropped++;
++				continue;
++			}
++			cnt = st->node_client_cnt[idx];
++			for (c = 0U; c < cnt && c < ZMESH_MAX_REMOTE_CLIENTS; ++c) {
++				struct zmesh_remote_sta *rs = &st->node_clients[idx][c];
++				if (memcmp(rs->info.mac, smac, 6U) != 0)
++					continue;
++				if (dlm > 0U)
++					rs->info.tx_mbps = dlm;
++				if (ulm > 0U)
++					rs->info.rx_mbps = ulm;
++				rs->last_seen_ms = zmesh_mono_ms();
++				{
++					struct zmesh_sta_track_entry *tr =
++						zmeshd_roam_find_sta(&st->roam, smac);
++					if (tr && memcmp(tr->owner_al, st->nodes[idx].al_mac, 6U) == 0) {
++						if (dlm > 0U)
++							tr->tx_mbps = dlm;
++						if (ulm > 0U)
++							tr->rx_mbps = ulm;
++					}
++				}
++				break;
++			}
+ 		}
+ 	}
+ }
+ 
++/*
++ * AP Metrics Response (0x800C) carries one 0x94 AP Metrics TLV per radio.
++ * parse_sta_link_metrics_tlvs() handles only client metrics (0x96/0xC8),
++ * so the radio channel utilisation and STA count never reached the node
++ * table and LuCI always showed no load. Apply those two fields here.
++ *
++ * Stock ZTE agents name their radios with ASCII RUIDs ("MAP24G"/"MAP5GL"),
++ * which can never match the real BSSIDs inside 0x94, and the order of the
++ * 0x94 TLVs varies between responses. Exact-match first; for the rest use a
++ * deterministic mapping (BSSIDs ascending <-> radios by band ascending) so
++ * the values are real and stable without touching any radio identity field
++ * (roaming / BSSID validation paths stay unchanged).
++ */
++static void apply_ap_metrics_tlvs(struct zmeshd_state *st, int idx,
++				  const struct zmesh_tlv_index *tlvs)
++{
++	struct {
++		uint8_t  bssid[6];
++		uint8_t  util;
++		uint16_t sta;
++	} m[ZMESH_MAX_RADIOS];
++	bool matched[ZMESH_MAX_RADIOS];
++	bool rused[ZMESH_MAX_RADIOS];
++	uint8_t mi[ZMESH_MAX_RADIOS], ri[ZMESH_MAX_RADIOS];
++	size_t n = 0U, nm = 0U, nr = 0U, i, j;
++	struct zmesh_node_ir *nd;
++	uint8_t swap;
++
++	if (!st || idx < 0 || (size_t)idx >= st->node_count || !tlvs)
++		return;
++	nd = &st->nodes[idx];
++	memset(matched, 0, sizeof(matched));
++	memset(rused, 0, sizeof(rused));
++
++	for (i = 0U; i < tlvs->count && n < ZMESH_MAX_RADIOS; ++i) {
++		const struct zmesh_tlv_span *t = &tlvs->items[i];
++
++		if (t->type != ZMESH_TLV_AP_METRICS || t->len < 9U)
++			continue;
++		memcpy(m[n].bssid, t->val, 6U);
++		m[n].util = (uint8_t)(((uint16_t)t->val[6] * 100U + 127U) / 255U);
++		m[n].sta = (uint16_t)(((uint16_t)t->val[7] << 8) | t->val[8]);
++		n++;
++	}
++	if (n == 0U || nd->radio_count == 0U)
++		return;
++
++	/* Stage 1: exact BSSID / RUID match. */
++	for (i = 0U; i < n; ++i) {
++		for (j = 0U; j < nd->radio_count && j < ZMESH_MAX_RADIOS; ++j) {
++			struct zmesh_radio_ir *rd = &nd->radios[j];
++
++			if ((!zmesh_mac_is_zero(rd->bssid) &&
++			     memcmp(rd->bssid, m[i].bssid, 6U) == 0) ||
++			    (!zmesh_mac_is_zero(rd->ruid) &&
++			     memcmp(rd->ruid, m[i].bssid, 6U) == 0)) {
++				rd->chan_util_pct = m[i].util;
++				rd->sta_count = m[i].sta;
++				matched[i] = true;
++				rused[j] = true;
++				break;
++			}
++		}
++	}
++
++	/* Stage 2: deterministic fallback for unmatched metrics. */
++	for (i = 0U; i < n; ++i)
++		if (!matched[i])
++			mi[nm++] = (uint8_t)i;
++	for (j = 0U; j < nd->radio_count && j < ZMESH_MAX_RADIOS; ++j)
++		if (!rused[j])
++			ri[nr++] = (uint8_t)j;
++	for (i = 0U; i < nm; ++i)
++		for (j = i + 1U; j < nm; ++j)
++			if (memcmp(m[mi[i]].bssid, m[mi[j]].bssid, 6U) > 0) {
++				swap = mi[i]; mi[i] = mi[j]; mi[j] = swap;
++			}
++	for (i = 0U; i < nr; ++i)
++		for (j = i + 1U; j < nr; ++j)
++			if (nd->radios[ri[i]].band > nd->radios[ri[j]].band) {
++				swap = ri[i]; ri[i] = ri[j]; ri[j] = swap;
++			}
++	for (i = 0U; i < nm && i < nr; ++i) {
++		struct zmesh_radio_ir *rd = &nd->radios[ri[i]];
++
++		rd->chan_util_pct = m[mi[i]].util;
++		rd->sta_count = m[mi[i]].sta;
++	}
++}
++
+ /*
+  * Handle IEEE 1905.1 0x0001 Topology Notification + WFA Multi-AP TLV 0x92
+  * Client Association Event with out-of-order Left guard (M1-T5, M1-R4).
+@@ -3334,6 +3629,10 @@ static void send_periodic_discovery(struct zmeshd_state *st)
+ 	if (zmesh_1905_build_discovery(buf, sizeof(buf), &len, ++st->mid_seq,
+ 				       st->net.local_mac, st->net.local_mac,
+ 				       has_ext ? &ext : NULL) == ZMESH_OK) {
++		if (st->fh_cfg.zte_identity)
++			(void)zmesh_1905_append_zte_identity(
++				buf, sizeof(buf), &len, st->net.local_mac,
++				"ZXSLC SR1010", st->fh_cfg.market_sign);
+ 		(void)zmeshd_net_send_l2(&st->net, ZMESH_1905_MCAST_MAC,
+ 					 ZMESH_ETH_P_1905, buf, len);
+ 	}
+@@ -3932,6 +4231,8 @@ static zmesh_err_t process_rx_cmdu(struct zmeshd_state *st,
+ 			if (midx >= 0) {
+ 				st->nodes[midx].last_seen_ms = zmesh_mono_ms();
+ 				parse_sta_link_metrics_tlvs(st, midx, &st->rx_tlvs);
++				if (hdr.msg_type == ZMESH_CMDU_AP_METRICS_RESP)
++					apply_ap_metrics_tlvs(st, midx, &st->rx_tlvs);
+ 			}
+ 			return ZMESH_OK;
+ 		}
+@@ -3944,8 +4245,11 @@ static zmesh_err_t process_rx_cmdu(struct zmeshd_state *st,
+ 		if (idx >= 0 && ethertype == ZMESH_ETH_P_1905) {
+ 			parse_assoc_clients_tlv(st, idx, &st->rx_tlvs);
+ 			if (hdr.msg_type == ZMESH_CMDU_ASSOC_STA_METRICS_R ||
+-			    hdr.msg_type == ZMESH_CMDU_AP_METRICS_RESP)
++			    hdr.msg_type == ZMESH_CMDU_AP_METRICS_RESP) {
+ 				parse_sta_link_metrics_tlvs(st, idx, &st->rx_tlvs);
++				if (hdr.msg_type == ZMESH_CMDU_AP_METRICS_RESP)
++					apply_ap_metrics_tlvs(st, idx, &st->rx_tlvs);
++			}
+ 			if (is_new && st->role == ZMESH_ROLE_CONTROLLER)
+ 				send_topo_query_to(st, src_mac);
+ 		}
+@@ -4091,7 +4395,7 @@ static size_t format_nodes_json(const struct zmeshd_state *st, char *out, size_t
+ 			     "\"backhaul_type\":\"%s\",\"hops\":%u,\"link_rssi_dbm\":%d,"
+ 			     "\"link_tx_mbps\":%u,\"link_rx_mbps\":%u,\"light_state\":%d,"
+ 			     "\"encrypted_ready\":%s,\"need_re_pair\":%s,\"tx_status\":\"%s\","
+-			     "\"ssh_managed\":%s,\"online\":%s,\"rx_packets\":%u,"
++			     "\"ssh_managed\":%s,\"ssh_telemetry\":%s,\"online\":%s,\"rx_packets\":%u,"
+ 			     "\"last_seen_ms\":%llu,"
+ 			     "\"capabilities\":{\"led\":%s,\"locate\":%s,\"reboot\":%s,"
+ 			     "\"radio_cfg\":%s,\"radio_override\":%s,\"upgrade\":%s,"
+@@ -4110,6 +4414,7 @@ static size_t format_nodes_json(const struct zmeshd_state *st, char *out, size_t
+ 			     nd->need_re_pair ? "true" : "false",
+ 			     etxst,
+ 			     nd->ssh_managed ? "true" : "false",
++			     nd->ssh_telemetry_ok ? "true" : "false",
+ 			     nd->online ? "true" : "false",
+ 			     (unsigned)nd->rx_packets,
+ 			     (unsigned long long)nd->last_seen_ms,
+@@ -4760,7 +5065,8 @@ static void format_roam_status_json(struct zmeshd_state *st, char *out, size_t o
+ 		"\"steering\":{\"soft_btm_sent\":%llu,\"hard_btm_sent\":%llu,"
+ 		"\"btm_accepted\":%llu,\"btm_rejected\":%llu,"
+ 		"\"nr_sync_pushes\":%llu,\"telemetry_queries_sent\":%llu,"
+-		"\"tracked_stas\":%zu,\"invalid_rssi_dropped\":%llu},"
++		"\"tracked_stas\":%zu,\"invalid_rssi_dropped\":%llu,"
++		"\"unknown_bssid_dropped\":%llu},"
+ 		"\"recent_events\":[",
+ 		(unsigned long long)st->dp.reactive_migrations,
+ 		(unsigned long long)st->roam_events,
+@@ -4778,7 +5084,8 @@ static void format_roam_status_json(struct zmeshd_state *st, char *out, size_t o
+ 		(unsigned long long)st->nr_sync_pushes,
+ 		(unsigned long long)st->roam.telemetry_queries_sent,
+ 		tracked,
+-		(unsigned long long)st->roam.invalid_rssi_dropped);
++		(unsigned long long)st->roam.invalid_rssi_dropped,
++		(unsigned long long)st->roam.unknown_bssid_dropped);
+ 
+ 	{
+ 		uint8_t k, cnt = st->roam.trace_count;
+@@ -4904,16 +5211,22 @@ static void rpc_handle_node_action(struct zmeshd_state *st, const char *req,
+ 					act_ir.band = 1U;
+ 					if (json_get_str(req, "band", sbuf, sizeof(sbuf)))
+ 						act_ir.band = parse_band_str(sbuf);
+-					if (json_get_int(req, "channel", &iv) && iv >= 0 && iv <= 255)
++					if (json_get_int(req, "channel", &iv) && iv >= 0 && iv <= 255) {
++						/* 0 = restore auto, distinct from "channel omitted" */
+ 						act_ir.channel = (uint8_t)iv;
++						act_ir.channel_set = true;
++					}
+ 					(void)json_get_str(req, "htmode", act_ir.htmode,
+ 							   sizeof(act_ir.htmode));
+ 					(void)json_get_str(req, "power_level", act_ir.power_level,
+ 							   sizeof(act_ir.power_level));
+ 					if (json_get_int(req, "txpower", &iv) && iv >= -128 && iv <= 127)
+ 						act_ir.txpower_dbm = (int8_t)iv;
+-					if (json_get_bool(req, "disabled", &bv))
++					if (json_get_bool(req, "disabled", &bv)) {
++						/* false is meaningful (radio on); absent must not mean disabled=false */
+ 						act_ir.disabled = bv;
++						act_ir.disabled_set = true;
++					}
+ 					if (json_get_str(req, "sta_mac", sbuf, sizeof(sbuf)))
+ 						(void)zmesh_parse_mac(sbuf, act_ir.sta_mac);
+ 					if (json_get_str(req, "src_bssid", sbuf, sizeof(sbuf)))
+@@ -5206,6 +5519,7 @@ static struct zmeshd_state *zmeshd_state_alloc(void)
+ 	if (!st)
+ 		return NULL;
+ 	zmeshd_ir_init(&st->ir);
++	zmeshd_ssh_probe_init(&st->ssh_probe);
+ 	init_default_roam_cfg(&st->roam_cfg);
+ 	(void)snprintf(st->sock_path, sizeof(st->sock_path), "%s", ZMESH_DEFAULT_SOCK_PATH);
+ 	(void)snprintf(st->conf_path, sizeof(st->conf_path), "%s", ZMESH_DEFAULT_CONF_PATH);
+@@ -5324,7 +5638,9 @@ int main(int argc, char **argv)
+ 			if (strcmp(r, "agent") == 0)
+ 				st->role = ZMESH_ROLE_AGENT;
+ 			else if (strcmp(r, "auto") == 0)
+-				st->role = ZMESH_ROLE_AUTO;
++				/* AUTO has no separate state machine: act as controller so
++				 * 1905 topology/client discovery and telemetry stay active. */
++				st->role = ZMESH_ROLE_CONTROLLER;
+ 			else
+ 				st->role = ZMESH_ROLE_CONTROLLER;
+ 		} else if (strcmp(argv[i], "--dump-modules") == 0)
+@@ -5363,6 +5679,14 @@ int main(int argc, char **argv)
+ 	signal(SIGTERM, on_signal);
+ 	signal(SIGHUP, on_signal);
+ 	signal(SIGPIPE, SIG_IGN);
++	{
++		struct sigaction sa_chld;
++		memset(&sa_chld, 0, sizeof(sa_chld));
++		sa_chld.sa_handler = on_signal;
++		sigemptyset(&sa_chld.sa_mask);
++		sa_chld.sa_flags = SA_NOCLDSTOP;
++		(void)sigaction(SIGCHLD, &sa_chld, NULL);
++	}
+ 
+ 	lfd = open_ipc_socket(st->sock_path);
+ 	if (lfd < 0) {
+@@ -5492,6 +5816,8 @@ int main(int argc, char **argv)
+ 
+ 		reap_roam_hooks(st);
+ 		now = zmesh_mono_ms();
++		zmeshd_ssh_probe_poll(&st->ssh_probe, st->nodes,
++				      st->node_count, now);
+ 		{
+ 			uint64_t hapd_iv = zmeshd_roam_calc_node_poll_ms(
+ 				&st->roam, ZMESH_MAX_NODES, st->net.local_mac,
+diff --git a/package/fxfall/zmesh/zmesh/src/daemon/zmeshd_roam.h b/package/fxfall/zmesh/zmesh/src/daemon/zmeshd_roam.h
+index 22103ed..53e71d2 100644
+--- a/package/fxfall/zmesh/zmesh/src/daemon/zmeshd_roam.h
++++ b/package/fxfall/zmesh/zmesh/src/daemon/zmeshd_roam.h
+@@ -142,6 +142,7 @@ struct zmeshd_roam_engine {
+ 	uint64_t                     btm_rejected;
+ 	uint64_t                     telemetry_queries_sent;
+ 	uint64_t                     invalid_rssi_dropped;
++	uint64_t                     unknown_bssid_dropped;
+ 	struct zmesh_roam_trace_item recent_events[ZMESH_ROAM_TRACE_RING_SZ];
+ 	uint8_t                      trace_head;
+ 	uint8_t                      trace_count;
+diff --git a/package/fxfall/zmesh/zmesh/src/modules/proto_zte_oem.c b/package/fxfall/zmesh/zmesh/src/modules/proto_zte_oem.c
+index ddb1bbc..285cc3b 100644
+--- a/package/fxfall/zmesh/zmesh/src/modules/proto_zte_oem.c
++++ b/package/fxfall/zmesh/zmesh/src/modules/proto_zte_oem.c
+@@ -19,6 +19,11 @@
+ static const uint8_t ZTE_OUI[3] = { 0x00, 0x19, 0xC6 };
+ static uint16_t g_zte_mid = 200U;
+ 
++/* Pending 0x8006 Channel Selection Request awaiting 0x8007 acknowledgement */
++static uint8_t  g_zte_cfg_pending_al[6];
++static uint64_t g_zte_cfg_pending_until_ms;
++static bool     g_zte_cfg_pending;
++
+ /*
+  * ACD vendor message: TLV 0x0B value = OUI(3) | 0x01 | band | msgtype |
+  * sub-TLVs (type u8, length be16, value). band: 0 = 2.4G, 1 = 5G (stock
+@@ -346,6 +351,39 @@ static int zte_oem_on_rx_cmdu(const struct zmesh_mod_host_api *host,
+ 	int rc;
+ 
+ 	(void)flags;
++	/* 0x8007 Channel Selection Response: TLV 0x8E = ruid(6)|resp_code(1),
++	 * 0 = Accept. Report the result via tx_status so the UI does not claim
++	 * "Synced" when the agent rejected or ignored our 0x8006 request. */
++	if (host && host->is_controller && host->find_node &&
++	    msg_type == ZMESH_CMDU_CHANNEL_SEL_RESP && tlv_buf && src_mac) {
++		bool saw = false, accept = true;
++		struct zmesh_node_ir *nd;
++
++		p = 0U;
++		while (p + 3U <= tlv_len) {
++			uint8_t t = tlv_buf[p];
++			uint16_t l = zte_rd_be16(tlv_buf + p + 1U);
++			if (t == ZMESH_TLV_EOM || (size_t)l > tlv_len - p - 3U)
++				break;
++			if (t == ZTE_TLV_MAP_CHANNEL_SEL_RESP && l >= 7U) {
++				saw = true;
++				if (tlv_buf[p + 9U] != 0U)
++					accept = false;
++			}
++			p += 3U + (size_t)l;
++		}
++		if (saw) {
++			nd = host->find_node(host->host_ctx, src_mac);
++			if (!nd && g_zte_cfg_pending)
++				nd = host->find_node(host->host_ctx, g_zte_cfg_pending_al);
++			if (nd)
++				(void)snprintf(nd->tx_status, sizeof(nd->tx_status),
++					       accept ? "synced" : "rolled_back");
++			g_zte_cfg_pending = false;
++			return 1;
++		}
++		return 0;
++	}
+ 	/* fronthaul is NULL while zmesh.global.zte_acd is 0: no ACD at all */
+ 	if (!host || !host->is_controller || !host->fronthaul || !host->send_cmdu_frag ||
+ 	    msg_type != ZMESH_CMDU_VENDOR_SPECIFIC || !tlv_buf || !src_mac)
+@@ -452,6 +490,94 @@ static int zte_oem_match(const struct zmesh_rx_frame *rx)
+ 	return 0;
+ }
+ 
++/*
++ * Stock ZTE agents put a static identity block in vendor TLV 0x0B of the
++ * AP Autoconfig Search / WSC CMDUs: OUI(3) | ver | class ... | 16B serial |
++ * NUL-padded UTF-8 friendly name | length-prefixed ASCII attributes with
++ * the firmware version, vendor and the "ZXSLC SRxxxx" board model.
++ * Without this the daemon can only fall back to the synthetic "ZTE-OEM-vN"
++ * string and the node list loses the real model / firmware / serial.
++ */
++static void zte_oem_parse_identity(const uint8_t *v, size_t l,
++				   struct zmesh_node_ir *nd)
++{
++	size_t i, n, alen;
++	char s[64];
++
++	if (!v || !nd || l < 26U)
++		return;
++
++	/* 16-byte NUL-padded serial number at offset 9 */
++	for (n = 0U; n < 16U && 9U + n < l && v[9U + n] >= 0x21U &&
++	     v[9U + n] <= 0x7eU; ++n)
++		;
++	if (n >= 8U && !nd->serial_number[0])
++		(void)snprintf(nd->serial_number, sizeof(nd->serial_number),
++			       "%.*s", (int)n, (const char *)(v + 9U));
++
++	/* Friendly name: NUL-padded UTF-8, typically starting at offset 73 */
++	if (!nd->name[0] && l > 73U && v[73U] != 0U) {
++		for (n = 73U; n < l && v[n] != 0U; ++n)
++			;
++		if (n > 73U && n - 73U < sizeof(nd->name)) {
++			memcpy(nd->name, v + 73U, n - 73U);
++			nd->name[n - 73U] = '\0';
++		}
++	}
++
++	/* Length-prefixed ASCII attributes anywhere past the header */
++	for (i = 26U; i + 1U < l; ) {
++		alen = v[i];
++		if (alen >= 2U && alen < sizeof(s) && i + 1U + alen <= l) {
++			bool printable = true;
++			for (n = 0U; n < alen; ++n) {
++				if (v[i + 1U + n] < 0x20U || v[i + 1U + n] > 0x7eU) {
++					printable = false;
++					break;
++				}
++			}
++			if (printable) {
++				memcpy(s, v + i + 1U, alen);
++				s[alen] = '\0';
++				if (strncmp(s, "ZXSLC", 5U) == 0 &&
++				    (!nd->model[0] || strncmp(nd->model, "ZTE-OEM-v", 9U) == 0))
++					(void)snprintf(nd->model, sizeof(nd->model), "%.47s", s);
++				else if (s[0] == 'V' && strchr(s, '.') != NULL && !nd->fw_ver[0])
++					(void)snprintf(nd->fw_ver, sizeof(nd->fw_ver), "%.31s", s);
++				else if (strcmp(s, "ZTE") == 0 && !nd->vendor[0])
++					(void)snprintf(nd->vendor, sizeof(nd->vendor), "%.31s", s);
++				i += 1U + alen;
++				continue;
++			}
++		}
++		i++;
++	}
++}
++
++/* Stock ZTE agents report panel LED state in v2 vendor sub-TLV 0x48 (or 0x21). */
++static void zte_oem_parse_led_state(const uint8_t *v, size_t l,
++				    struct zmesh_node_ir *nd)
++{
++	size_t s;
++
++	if (!v || !nd || l < 9U || v[3U] != 0x02U)
++		return;
++	for (s = 6U; s + 3U <= l; ) {
++		uint8_t st = v[s];
++		uint16_t sl = (uint16_t)(((uint16_t)v[s + 1U] << 8) | v[s + 2U]);
++		const uint8_t *sv;
++
++		if (s + 3U + (size_t)sl > l)
++			break;
++		sv = v + s + 3U;
++		if (st == 0x48U && sl >= 1U)
++			nd->light_state = sv[sl - 1U] ? 1 : 0;
++		else if (st == 0x21U && sl == 7U)
++			nd->light_state = sv[6U] ? 1 : 0;
++		s += 3U + (size_t)sl;
++	}
++}
++
+ static zmesh_err_t zte_oem_decode(const struct zmesh_rx_frame *rx,
+ 				  struct zmesh_ir_event *ev)
+ {
+@@ -461,6 +587,7 @@ static zmesh_err_t zte_oem_decode(const struct zmesh_rx_frame *rx,
+ 	if (!rx || !ev)
+ 		return ZMESH_ERR_INVAL;
+ 	memset(ev, 0, sizeof(*ev));
++	ev->node.light_state = -1;
+ 	memcpy(ev->src_mac, rx->src_mac, 6U);
+ 	memcpy(ev->node.al_mac, rx->src_mac, 6U);
+ 
+@@ -474,6 +601,10 @@ static zmesh_err_t zte_oem_decode(const struct zmesh_rx_frame *rx,
+ 			cls = vt->val[5];
+ 		}
+ 		zmesh_1905_extract_topo_tlvs(rx->tlvs, &ev->node);
++		if (vt && vt->len >= 26U)
++			zte_oem_parse_identity(vt->val, vt->len, &ev->node);
++		if (vt && vt->len >= 9U)
++			zte_oem_parse_led_state(vt->val, vt->len, &ev->node);
+ 	}
+ 
+ 	ev->kind = (rx->msg_type == ZMESH_CMDU_VENDOR_SPECIFIC) ?
+@@ -484,8 +615,9 @@ static zmesh_err_t zte_oem_decode(const struct zmesh_rx_frame *rx,
+ 		(void)snprintf(ev->node.model, sizeof(ev->node.model), "ZTE-OEM-v%u", (unsigned)ver);
+ 	(void)snprintf(ev->node.proto_id, sizeof(ev->node.proto_id), "zte_oem");
+ 	ev->node.role = ZMESH_ROLE_AGENT;
+-	ev->node.light_state = -1;
+-	ev->node.caps_mask |= ZMESH_CAP_STEER;
++	ev->node.caps_mask |= ZMESH_CAP_STEER | ZMESH_CAP_LED |
++			      ZMESH_CAP_LOCATE | ZMESH_CAP_REBOOT |
++			      ZMESH_CAP_RADIO_OVERRIDE | ZMESH_CAP_KICK;
+ 	ev->node.backhaul = ZMESH_LINK_WIRED;
+ 	ev->node.online = true;
+ 	ev->node.last_seen_ms = zmesh_mono_ms();
+@@ -556,12 +688,379 @@ static zmesh_err_t zte_oem_lower_roam(const struct zmesh_node_ir *target,
+ 					     g_zte_mid++, &safe_req);
+ }
+ 
++/*
++ * Legacy zte_mesh_1905.c carried two controller -> stock ZTE agent commands
++ * that the modular rewrite omitted. Restore them here so the LuCI node/
++ * signal controls actually dispatch to the device instead of being no-ops:
++ *
++ *  1) CMDU_VENDOR_SPECIFIC (0x0004): AL_MAC + Vendor Specific 00:19:C6
++ *     02 <seq> 07 | sub 0x21 | BE16(7) | dst_al_mac(6) | on(1)
++ *     (panel LED on/off; 0x20 is the same envelope for reboot)
++ *  2) CMDU_CHANNEL_SEL_REQ (0x8006): TLV 0x6C Channel Preference
++ *     (ruid(6)|1|opclass|1|channel|0xE0) and TLV 0x6D TX Power Limit
++ *     (ruid(6)|txpower_dbm), the standard Multi-AP knobs stock ZTE
++ *     agents accept.
++ */
++static zmesh_err_t zte_oem_send_vendor_cmd(const struct zmesh_mod_host_api *host,
++					   struct zmesh_node_ir *target,
++					   uint8_t sub, uint8_t val)
++{
++	uint8_t tlvs[64], zpay[16];
++	struct zmesh_cmdu_writer w;
++	size_t off = 0U;
++
++	if (!host || !target || !host->send_cmdu_frag || !host->next_mid)
++		return ZMESH_ERR_UNSUPPORTED;
++
++	memset(zpay, 0, sizeof(zpay));
++	memcpy(zpay, ZTE_OUI, 3U);
++	zpay[3U] = 0x02U;
++	zpay[4U] = 0x00U;
++	zpay[5U] = 0x07U;
++	zpay[6U] = sub;
++	zpay[7U] = 0x00U;
++	zpay[8U] = 0x07U;
++	memcpy(zpay + 9U, target->al_mac, 6U);
++	zpay[15U] = val;
++
++	w.buf = tlvs;
++	w.cap = sizeof(tlvs);
++	w.len = 0U;
++	w.overflow = false;
++	if (zmesh_cmdu_put_tlv(&w, ZMESH_TLV_AL_MAC, host->local_al_mac, 6U) != ZMESH_OK ||
++	    zmesh_cmdu_put_tlv(&w, ZMESH_TLV_VENDOR_SPECIFIC, zpay, sizeof(zpay)) != ZMESH_OK ||
++	    zmesh_cmdu_finish(&w, &off) != ZMESH_OK)
++		return ZMESH_ERR_NOSPC;
++
++	if (host->send_cmdu_frag(host->host_ctx, target->al_mac,
++				 ZMESH_CMDU_VENDOR_SPECIFIC,
++				 host->next_mid(host->host_ctx), 0U,
++				 tlvs, off) != 0)
++		return ZMESH_ERR_IO;
++	return ZMESH_OK;
++}
++
++static uint16_t zte_oem_bw_from_htmode(const char *htmode)
++{
++	const char *s = htmode ? htmode : "";
++
++	if (strstr(s, "320") != NULL)
++		return 320U;
++	if (strstr(s, "160") != NULL)
++		return 160U;
++	if (strstr(s, "80") != NULL)
++		return 80U;
++	if (strstr(s, "40") != NULL)
++		return 40U;
++	if (strstr(s, "20") != NULL)
++		return 20U;
++	return 0U;
++}
++
++static uint8_t zte_oem_opclass_for(uint8_t band, uint8_t channel, uint16_t bw_mhz)
++{
++	if (band == 0U) {
++		if (bw_mhz >= 40U && channel >= 5U && channel <= 13U)
++			return 84U;
++		if (bw_mhz >= 40U)
++			return 83U;
++		return 81U;
++	}
++	if (band == 2U)
++		return 131U;
++	/* Avoid CN-rejected opclass 121 (ch 100..144) on ZTE OEM APs. */
++	if (bw_mhz >= 160U && channel >= 36U && channel <= 64U)
++		return 129U;
++	if (bw_mhz >= 80U && ((channel >= 36U && channel <= 64U) ||
++			      (channel >= 149U && channel <= 161U)))
++		return 128U;
++	if (bw_mhz >= 40U && channel >= 36U && channel <= 161U)
++		return (channel >= 149U) ? 126U : ((channel >= 52U) ? 119U : 116U);
++	return (channel >= 149U) ? 125U :
++	       ((channel >= 52U) ? 118U : 115U);
++}
++
++static zmesh_err_t zte_oem_send_radio_cfg(const struct zmesh_mod_host_api *host,
++					  struct zmesh_node_ir *target,
++					  const struct zmesh_action_ir *act)
++{
++	uint8_t tlvs[128], ruid[6], cpref[11], txp[7], opclass;
++	uint16_t bw_mhz;
++	struct zmesh_cmdu_writer w;
++	size_t off = 0U, i;
++	int8_t pwr;
++
++	if (!host || !target || !act || !host->send_cmdu_frag || !host->next_mid)
++		return ZMESH_ERR_UNSUPPORTED;
++	if (act->band > 2U)
++		return ZMESH_ERR_INVAL;
++
++	memcpy(ruid, target->al_mac, 6U);
++	for (i = 0U; i < target->radio_count && i < ZMESH_MAX_RADIOS; ++i) {
++		const struct zmesh_radio_ir *rd = &target->radios[i];
++		if (rd->band != act->band)
++			continue;
++		if (!zmesh_mac_is_zero(rd->ruid))
++			memcpy(ruid, rd->ruid, 6U);
++		break;
++	}
++
++	w.buf = tlvs;
++	w.cap = sizeof(tlvs);
++	w.len = 0U;
++	w.overflow = false;
++
++	bw_mhz = zte_oem_bw_from_htmode(act->htmode);
++	if (bw_mhz == 0U && act->band == 0U)
++		bw_mhz = 20U;
++
++	/* WFA Multi-AP R2 / ZTE OEM expects TLV 0x8B (Channel Preference),
++	 * not the generic 0x6C.  Stock ZTE agents only apply the channel and
++	 * TX power carried by 0x8006 (legacy 48e40852): the opclass bandwidth
++	 * is ignored, so a bandwidth-only change must not dispatch a frame. */
++	if (act->channel > 0U || act->channel_set) {
++		uint8_t channel = act->channel;
++
++		if (channel == 0U) {
++			/* restore_auto: empty operating-class list clears the
++			 * agent's fixed channel override (legacy 48e40852). */
++			memset(cpref, 0, sizeof(cpref));
++			memcpy(cpref, ruid, 6U);
++			cpref[6U] = 0U;
++			if (zmesh_cmdu_put_tlv(&w, ZTE_TLV_MAP_CHANNEL_PREFERENCE,
++					       cpref, 7U) != ZMESH_OK)
++				return ZMESH_ERR_NOSPC;
++		} else {
++			opclass = zte_oem_opclass_for(act->band, channel, bw_mhz);
++			memcpy(cpref, ruid, 6U);
++			cpref[6U] = 1U;
++			cpref[7U] = opclass;
++			cpref[8U] = 1U;
++			cpref[9U] = channel;
++			cpref[10U] = 0xE0U; /* Preference 14 (highest explicit), Reason 0 */
++			if (zmesh_cmdu_put_tlv(&w, ZTE_TLV_MAP_CHANNEL_PREFERENCE,
++					       cpref, sizeof(cpref)) != ZMESH_OK)
++				return ZMESH_ERR_NOSPC;
++		}
++	}
++
++	pwr = act->txpower_dbm;
++	if (pwr <= 0) {
++		if (strcmp(act->power_level, "high") == 0)
++			pwr = 23;
++		else if (strcmp(act->power_level, "middle") == 0)
++			pwr = 17;
++		else if (strcmp(act->power_level, "low") == 0)
++			pwr = 11;
++	}
++	if (pwr >= 1 && pwr <= 30) {
++		memcpy(txp, ruid, 6U);
++		txp[6U] = (uint8_t)pwr;
++		if (zmesh_cmdu_put_tlv(&w, ZTE_TLV_MAP_TX_POWER_LIMIT,
++				       txp, sizeof(txp)) != ZMESH_OK)
++			return ZMESH_ERR_NOSPC;
++	}
++	if (w.len == 0U)
++		return ZMESH_OK;
++	if (zmesh_cmdu_finish(&w, &off) != ZMESH_OK)
++		return ZMESH_ERR_NOSPC;
++
++	if (host->send_cmdu_frag(host->host_ctx, target->al_mac,
++				 ZMESH_CMDU_CHANNEL_SEL_REQ,
++				 host->next_mid(host->host_ctx), 0U,
++				 tlvs, off) != 0)
++		return ZMESH_ERR_IO;
++
++	/* Wait for 0x8007 / TLV 0x8E before reporting success in the UI. */
++	memcpy(g_zte_cfg_pending_al, target->al_mac, 6U);
++	g_zte_cfg_pending_until_ms = host->now_ms + 5000U;
++	g_zte_cfg_pending = true;
++	(void)snprintf(target->tx_status, sizeof(target->tx_status), "applying");
++	return ZMESH_OK;
++}
++
++/* Locate blinks the panel LED ~5 times over 5s via the controller 500ms tick. */
++static uint64_t g_zte_locate_until_ms = 0U;
++static uint64_t g_zte_locate_last_ms = 0U;
++static uint8_t  g_zte_locate_al[6];
++static bool     g_zte_locate_on = false;
++static bool     g_zte_locate_active = false;
++
++static void zte_oem_on_tick(const struct zmesh_mod_host_api *host,
++			    struct zmesh_node_ir *nodes, size_t node_count)
++{
++	struct zmesh_node_ir *nd = NULL;
++	size_t i;
++	bool want_on;
++	zmesh_err_t rc;
++
++	if (!host || !host->is_controller)
++		return;
++	if (g_zte_cfg_pending && host->now_ms >= g_zte_cfg_pending_until_ms) {
++		g_zte_cfg_pending = false;
++		nd = host->find_node ?
++			host->find_node(host->host_ctx, g_zte_cfg_pending_al) : NULL;
++		if (nd && strcmp(nd->tx_status, "applying") == 0)
++			(void)snprintf(nd->tx_status, sizeof(nd->tx_status),
++				       "rolled_back");
++	}
++	if (!g_zte_locate_active)
++		return;
++	for (i = 0U; i < node_count; ++i) {
++		if (memcmp(nodes[i].al_mac, g_zte_locate_al, 6U) == 0) {
++			nd = &nodes[i];
++			break;
++		}
++	}
++	if (host->now_ms >= g_zte_locate_until_ms) {
++		g_zte_locate_active = false;
++		g_zte_locate_until_ms = 0U;
++		want_on = false;
++	} else if (host->now_ms - g_zte_locate_last_ms < 450U) {
++		return;
++	} else {
++		g_zte_locate_last_ms = host->now_ms;
++		want_on = !g_zte_locate_on;
++	}
++	g_zte_locate_on = want_on;
++	if (nd) {
++		rc = zte_oem_send_vendor_cmd(host, nd, 0x21U, want_on ? 1U : 0U);
++		if (rc == ZMESH_OK)
++			nd->light_state = want_on ? 1 : 0;
++	}
++}
++
++/*
++ * CMDU 0x8016 Client Association Control Request (WFA Multi-AP §17.2.33):
++ * Stock ZTE multiapd ClientAssocControlRequestReceive uses a 184B (2x92B)
++ * stack array and drops multi-TLV 0x8016 frames. Emit one separate CMDU per
++ * BSSID carrying TLV 0x01 (Controller AL MAC) + a single TLV 0x9D, with the
++ * legacy 3600s block validity (0 for unblock).
++ */
++static zmesh_err_t zte_oem_send_assoc_ctrl_one(
++	const struct zmesh_mod_host_api *host,
++	struct zmesh_node_ir *target,
++	const uint8_t bssid[6], const uint8_t sta_mac[6], bool block)
++{
++	uint8_t tlvs[64], body[16];
++	struct zmesh_cmdu_writer w;
++	size_t off = 0U;
++
++	memset(body, 0, sizeof(body));
++	if (bssid)
++		memcpy(body, bssid, 6U);
++	body[6U] = block ? 0x00U : 0x01U;
++	body[7U] = block ? 0x0EU : 0U; /* 3600s = 0x0E10 (BE) */
++	body[8U] = block ? 0x10U : 0U;
++	body[9U] = 1U;
++	memcpy(body + 10U, sta_mac, 6U);
++
++	w.buf = tlvs;
++	w.cap = sizeof(tlvs);
++	w.len = 0U;
++	w.overflow = false;
++	if (zmesh_cmdu_put_tlv(&w, ZMESH_TLV_AL_MAC, host->local_al_mac, 6U) != ZMESH_OK ||
++	    zmesh_cmdu_put_tlv(&w, ZMESH_TLV_CLIENT_ASSOC_CTRL, body, sizeof(body)) != ZMESH_OK ||
++	    zmesh_cmdu_finish(&w, &off) != ZMESH_OK)
++		return ZMESH_ERR_NOSPC;
++
++	if (host->send_cmdu_frag(host->host_ctx, target->al_mac,
++				 ZMESH_CMDU_CLIENT_ASSOC_CTRL,
++				 host->next_mid(host->host_ctx), 0U,
++				 tlvs, off) != 0)
++		return ZMESH_ERR_IO;
++	return ZMESH_OK;
++}
++
++static zmesh_err_t zte_oem_send_client_assoc_ctrl(
++	const struct zmesh_mod_host_api *host,
++	struct zmesh_node_ir *target,
++	const struct zmesh_action_ir *act)
++{
++	bool block = (act->kind != ZMESH_ACT_UNBLOCK);
++	size_t i, sent = 0U;
++	zmesh_err_t rc;
++
++	if (!host || !target || !act || !host->send_cmdu_frag || !host->next_mid)
++		return ZMESH_ERR_UNSUPPORTED;
++	if (zmesh_mac_is_zero(act->sta_mac))
++		return ZMESH_ERR_INVAL;
++
++	if (!zmesh_mac_is_zero(act->src_bssid))
++		return zte_oem_send_assoc_ctrl_one(host, target, act->src_bssid,
++						   act->sta_mac, block);
++
++	for (i = 0U; i < target->radio_count && i < ZMESH_MAX_RADIOS; ++i) {
++		const struct zmesh_radio_ir *rd = &target->radios[i];
++		if (!rd->bssid_verified || zmesh_mac_is_zero(rd->bssid))
++			continue;
++		rc = zte_oem_send_assoc_ctrl_one(host, target, rd->bssid,
++						 act->sta_mac, block);
++		if (rc != ZMESH_OK)
++			return rc;
++		sent++;
++	}
++	if (sent == 0U)
++		return zte_oem_send_assoc_ctrl_one(host, target, NULL,
++						   act->sta_mac, block);
++	return ZMESH_OK;
++}
++
++static zmesh_err_t zte_oem_exec_action(const struct zmesh_mod_host_api *host,
++				       struct zmesh_node_ir *target,
++				       const struct zmesh_action_ir *act)
++{
++	zmesh_err_t rc;
++
++	if (!host || !target || !act)
++		return ZMESH_ERR_INVAL;
++	if (!host->is_controller)
++		return ZMESH_ERR_UNSUPPORTED;
++
++	switch (act->kind) {
++	case ZMESH_ACT_LOCATE:
++		rc = zte_oem_send_vendor_cmd(host, target, 0x21U, 1U);
++		if (rc == ZMESH_OK) {
++			target->light_state = 1;
++			memcpy(g_zte_locate_al, target->al_mac, 6U);
++			g_zte_locate_until_ms = host->now_ms + 5000U;
++			g_zte_locate_last_ms = host->now_ms;
++			g_zte_locate_on = true;
++			g_zte_locate_active = true;
++		}
++		return rc;
++	case ZMESH_ACT_LED_ON:
++		rc = zte_oem_send_vendor_cmd(host, target, 0x21U, 1U);
++		if (rc == ZMESH_OK)
++			target->light_state = 1;
++		return rc;
++	case ZMESH_ACT_LED_OFF:
++		rc = zte_oem_send_vendor_cmd(host, target, 0x21U, 0U);
++		if (rc == ZMESH_OK)
++			target->light_state = 0;
++		return rc;
++	case ZMESH_ACT_REBOOT:
++		return zte_oem_send_vendor_cmd(host, target, 0x20U, 1U);
++	case ZMESH_ACT_TXPOWER:
++	case ZMESH_ACT_RADIO_CFG:
++		return zte_oem_send_radio_cfg(host, target, act);
++	case ZMESH_ACT_KICK:
++	case ZMESH_ACT_BLOCK:
++	case ZMESH_ACT_UNBLOCK:
++		return zte_oem_send_client_assoc_ctrl(host, target, act);
++	default:
++		return ZMESH_ERR_UNSUPPORTED;
++	}
++}
++
+ static const struct zmesh_proto_ops g_zte_oem_ops = {
+ 	.match_frame  = zte_oem_match,
+ 	.decode_to_ir = zte_oem_decode,
+ 	.lower_intent = zte_oem_lower_intent,
+ 	.lower_roam   = zte_oem_lower_roam,
+-	.on_rx_cmdu   = zte_oem_on_rx_cmdu
++	.on_rx_cmdu   = zte_oem_on_rx_cmdu,
++	.on_tick      = zte_oem_on_tick,
++	.exec_action  = zte_oem_exec_action
+ };
+ 
+ static const struct zmesh_mod_desc g_zte_oem_desc = {
+diff --git a/package/fxfall/zmesh/zmesh/tests/test_zmesh_roam_m3.c b/package/fxfall/zmesh/zmesh/tests/test_zmesh_roam_m3.c
+index aac18c9..2b1380c 100644
+--- a/package/fxfall/zmesh/zmesh/tests/test_zmesh_roam_m3.c
++++ b/package/fxfall/zmesh/zmesh/tests/test_zmesh_roam_m3.c
+@@ -277,11 +277,144 @@ static void test_m3_r3_iot_wired_and_mlo_exemptions(void)
+ 	assert(!zmeshd_roam_can_band_steer_up(e_dual, "aimesh", 20000ULL));
+ }
+ 
++static void test_issue2_4_5_tlv_a2_vs_c8_and_zombie_reap(void)
++{
++	struct zmeshd_state *st = zmeshd_state_alloc();
++	struct zmesh_node_ir nd;
++	struct zmesh_client_ir cli;
++	struct zmesh_tlv_index tlvs;
++	const uint8_t al[6]   = { 0x7C, 0x7D, 0x21, 0xE2, 0x52, 0xC5 };
++	const uint8_t bss2[6] = { 0x7C, 0x7D, 0x21, 0xE2, 0x52, 0xC5 };
++	const uint8_t bss5[6] = { 0x7C, 0x7D, 0x21, 0xE2, 0x52, 0xC6 };
++	const uint8_t sta[6]  = { 0x74, 0x15, 0x75, 0xCB, 0x9E, 0x55 };
++	const uint8_t bogus[6]= { 0xB6, 0x74, 0x40, 0x00, 0x54, 0x9D };
++	/* Real 34-byte WFA Multi-AP R1 TLV 0xA2 (Associated STA Traffic Stats, BytesSent >= 16MB) */
++	uint8_t tlv_a2[34];
++	uint8_t tlv_c8[29];
++	uint8_t smac[6], bmac[6];
++	uint16_t dlm = 0U, ulm = 0U;
++	struct zmesh_sta_track_entry *tr;
++	pid_t child;
++	int wstatus = 0, tries;
++
++	assert(st != NULL);
++	memset(&nd, 0, sizeof(nd));
++	memcpy(nd.al_mac, al, 6U);
++	(void)snprintf(nd.proto_id, sizeof(nd.proto_id), "zte_oem");
++	nd.online = true;
++	nd.light_state = -1;
++	nd.radio_count = 2U;
++	nd.radios[0].present = true;
++	nd.radios[0].band = 0U;
++	nd.radios[0].bssid_verified = true;
++	memcpy(nd.radios[0].bssid, bss2, 6U);
++	memcpy(nd.radios[0].ruid, bss2, 6U);
++	nd.radios[1].present = true;
++	nd.radios[1].band = 1U;
++	nd.radios[1].bssid_verified = true;
++	memcpy(nd.radios[1].bssid, bss5, 6U);
++	memcpy(nd.radios[1].ruid, bss5, 6U);
++	assert(upsert_node_idx(st, &nd, NULL) == 0);
++
++	/* Seed STA on real 5G BSSID via 0x96 telemetry */
++	memset(&cli, 0, sizeof(cli));
++	memcpy(cli.mac, sta, 6U);
++	memcpy(cli.bssid, bss5, 6U);
++	(void)snprintf(cli.conn_type, sizeof(cli.conn_type), "wifi");
++	(void)snprintf(cli.band, sizeof(cli.band), "5G");
++	cli.signal_dbm = -55;
++	cli.source_bit = ZMESH_CLI_SRC_1905_METRICS;
++	host_report_client(st, al, &cli);
++	assert(st->roam_events == 0ULL);
++	assert(st->node_clients[0][0].info.roam_count == 0U);
++	assert(st->node_clients[0][0].info.signal_dbm == -55);
++
++	/* 1. 34-byte TLV 0xA2 (Traffic Stats) MUST be rejected by ext-link parser and ignored in 0x800C */
++	memset(tlv_a2, 0, sizeof(tlv_a2));
++	memcpy(tlv_a2, sta, 6U);
++	tlv_a2[6] = 0x05U; /* BytesSent MSB != 0 */
++	memcpy(tlv_a2 + 7U, bogus, 6U);
++	assert(!zmesh_1905_parse_ext_sta_link_metrics(tlv_a2, sizeof(tlv_a2),
++						      smac, bmac, &dlm, &ulm));
++	memset(&tlvs, 0, sizeof(tlvs));
++	tlvs.count = 1U;
++	tlvs.items[0].type = ZMESH_TLV_ASSOC_STA_TRAFFIC_STATS;
++	tlvs.items[0].val = tlv_a2;
++	tlvs.items[0].len = sizeof(tlv_a2);
++	parse_sta_link_metrics_tlvs(st, 0, &tlvs);
++	assert(st->roam_events == 0ULL);
++	assert(st->node_clients[0][0].info.roam_count == 0U);
++	assert(memcmp(st->node_clients[0][0].info.bssid, bss5, 6U) == 0);
++	assert(st->node_clients[0][0].info.signal_dbm == -55);
++
++	/* 2. Valid 29-byte Multi-AP R2 TLV 0xC8 updates rates in-place without clearing RSSI or roaming */
++	memset(tlv_c8, 0, sizeof(tlv_c8));
++	memcpy(tlv_c8, sta, 6U);
++	tlv_c8[6] = 1U;
++	memcpy(tlv_c8 + 7U, bss5, 6U);
++	tlv_c8[13] = 0x00U; tlv_c8[14] = 0x0DU; tlv_c8[15] = 0x2FU; tlv_c8[16] = 0x00U; /* 864000 kbps */
++	tlv_c8[17] = 0x00U; tlv_c8[18] = 0x06U; tlv_c8[19] = 0x97U; tlv_c8[20] = 0x80U; /* 432000 kbps */
++	memset(&tlvs, 0, sizeof(tlvs));
++	tlvs.count = 1U;
++	tlvs.items[0].type = ZMESH_TLV_EXT_ASSOC_STA_METRIC;
++	tlvs.items[0].val = tlv_c8;
++	tlvs.items[0].len = sizeof(tlv_c8);
++	parse_sta_link_metrics_tlvs(st, 0, &tlvs);
++	assert(st->node_clients[0][0].info.tx_mbps == 864U);
++	assert(st->node_clients[0][0].info.rx_mbps == 432U);
++	assert(st->roam_events == 0ULL);
++	assert(st->node_clients[0][0].info.roam_count == 0U);
++	tr = zmeshd_roam_find_sta(&st->roam, sta);
++	assert(tr != NULL && tr->has_rssi);
++
++	/* 3. Unknown non-radio BSSID in 0x96 telemetry is dropped without triggering roam or -127 RSSI */
++	memset(&cli, 0, sizeof(cli));
++	memcpy(cli.mac, sta, 6U);
++	memcpy(cli.bssid, bogus, 6U);
++	(void)snprintf(cli.conn_type, sizeof(cli.conn_type), "wifi");
++	cli.signal_dbm = ZMESH_RSSI_INVALID;
++	cli.source_bit = ZMESH_CLI_SRC_1905_METRICS;
++	host_report_client(st, al, &cli);
++	assert(st->roam.unknown_bssid_dropped >= 1ULL);
++	assert(st->roam_events == 0ULL);
++	assert(st->node_clients[0][0].info.roam_count == 0U);
++	assert(memcmp(st->node_clients[0][0].info.bssid, bss5, 6U) == 0);
++	assert(st->node_clients[0][0].info.signal_dbm == -55);
++	tr = zmeshd_roam_find_sta(&st->roam, sta);
++	assert(tr != NULL && tr->has_rssi);
++
++	/* 4. Valid same-node band roam (verified 5G -> verified 2.4G with invalid RSSI does NOT roam) */
++	memset(&cli, 0, sizeof(cli));
++	memcpy(cli.mac, sta, 6U);
++	memcpy(cli.bssid, bss2, 6U);
++	(void)snprintf(cli.conn_type, sizeof(cli.conn_type), "wifi");
++	cli.signal_dbm = 0;
++	cli.source_bit = ZMESH_CLI_SRC_1905_METRICS;
++	host_report_client(st, al, &cli);
++	assert(st->node_clients[0][0].info.roam_count == 0U);
++
++	/* 5. reap_roam_hooks() reaps even untracked forked children (e.g. async sync-local-wifi) */
++	child = fork();
++	assert(child >= 0);
++	if (child == 0)
++		_exit(0);
++	for (tries = 0; tries < 50; ++tries) {
++		reap_roam_hooks(st);
++		if (waitpid(child, &wstatus, WNOHANG) < 0 && errno == ECHILD)
++			break;
++		usleep(10000);
++	}
++	assert(waitpid(child, &wstatus, WNOHANG) < 0 && errno == ECHILD);
++
++	zmeshd_state_free(st);
++}
++
+ int main(void)
+ {
+ 	test_m3_r1_rcpi_sanitization_and_1905_telemetry();
+ 	test_m3_r2_q4_ewma_glitch_immunity_and_adaptive_poll();
+ 	test_m3_r3_iot_wired_and_mlo_exemptions();
+-	printf("test_zmesh_roam_m3: ALL M3-R1..R3 POSITIVE & COUNTER-PROOF CHECKS PASSED\n");
++	test_issue2_4_5_tlv_a2_vs_c8_and_zombie_reap();
++	printf("test_zmesh_roam_m3: ALL M3-R1..R3 + ISSUE #2/#4/#5 CHECKS PASSED\n");
+ 	return 0;
+ }
+diff --git a/target/linux/zte/Makefile b/target/linux/zte/Makefile
+index 7a6ce5d..df40428 100644
+--- a/target/linux/zte/Makefile
++++ b/target/linux/zte/Makefile
+@@ -5,7 +5,7 @@ include $(TOPDIR)/rules.mk
+ BOARD:=zte
+ BOARDNAME:=ZTE SoCs
+ SUBTARGETS:=zx279133
+-FEATURES:=dt gpio ramdisk cpiogz squashfs usb nand pci pcie
++FEATURES:=dt gpio ramdisk cpiogz squashfs usb nand pci pcie fpu
+ KERNEL_PATCHVER:=7.3
+ 
+ DEVICE_TYPE:=basic
