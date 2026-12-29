@@ -461,7 +461,7 @@ index 57c7a1d..42c2a84 100644
  		$(1)/lib/upgrade/keep.d
  	$(INSTALL_BIN) $(PKG_BUILD_DIR)/zmeshd $(1)/usr/sbin/zmeshd
  	$(INSTALL_BIN) $(PKG_BUILD_DIR)/zmesh-upgrade $(1)/usr/sbin/zmesh-upgrade
-+	$(INSTALL_CONF) ./files/zte_node_ed25519 $(1)/etc/zmesh/zte_node_ed25519
++	@[ -f ./files/zte_node_ed25519 ] && $(INSTALL_CONF) ./files/zte_node_ed25519 $(1)/etc/zmesh/zte_node_ed25519 || true
  	$(INSTALL_CONF) ./files/zmesh.config $(1)/etc/config/zmesh
  	$(INSTALL_BIN) ./files/zmeshd.init $(1)/etc/init.d/zmeshd
  	$(INSTALL_BIN) ./files/50-zmesh-wps $(1)/etc/hotplug.d/button/50-zmesh-wps
