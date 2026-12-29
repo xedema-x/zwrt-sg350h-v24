@@ -56,9 +56,32 @@ jobs:
             echo "仓库内已有对齐文件，跳过下载"
           fi
           ls -l files/
-          for f in v24.config ZWRT-changes.patch hunan.m3u v24-luci.zmesh 40_dhcp.js; do
+          for f in v24.config ZWRT-changes.patch hunan.m3u v24-luci.zmesh 40_dhcp.js \
+                   zmeshd_ssh_probe.c zmeshd_ssh_probe.h; do
             [ -s "files/$f" ] || { echo "缺少 files/$f"; exit 1; }
           done
+
+      - name: 把密钥安装改为条件安装（不提交私钥）
+        run: |
+          python3 - <<'PY'
+          p = 'files/ZWRT-changes.patch'
+          s = open(p, encoding='utf-8').read()
+          old = '+\t$(INSTALL_CONF) ./files/zte_node_ed25519 $(1)/etc/zmesh/zte_node_ed25519'
+          new = ('+\t@[ -f ./files/zte_node_ed25519 ] && '
+                 '$(INSTALL_CONF) ./files/zte_node_ed25519 $(1)/etc/zmesh/zte_node_ed25519'
+                 ' || true')
+          if old in s:
+              n = s.count(old)
+              s = s.replace(old, new)
+              assert s.count('\n') == open(p, encoding='utf-8').read().count('\n'), '行数变了，git apply 会失败'
+              open(p, 'w', encoding='utf-8').write(s)
+              print(f'已改写 {n} 处：密钥仅在文件存在时安装')
+          elif new in s:
+              print('已是条件安装，跳过')
+          else:
+              raise SystemExit('未找到待改写的密钥安装行，上游可能已改动')
+          PY
+          grep -n 'zte_node_ed25519' files/ZWRT-changes.patch || true
 
       - name: 安装编译依赖
         run: |
@@ -94,6 +117,13 @@ jobs:
           echo "补丁应用完成"
           cp ../files/v24-luci.zmesh \
              package/fxfall/zmesh/luci-app-zmesh/root/usr/share/rpcd/ucode/luci.zmesh
+
+          # 补入 SSH 探针源码（基线未跟踪文件，补丁已把它加入 DAEMON_SRCS）
+          DST=package/fxfall/zmesh/zmesh/src/daemon
+          [ -d "$DST" ] || { echo "未找到 $DST"; exit 1; }
+          cp ../files/zmeshd_ssh_probe.c ../files/zmeshd_ssh_probe.h "$DST"/
+          md5sum "$DST"/zmeshd_ssh_probe.c "$DST"/zmeshd_ssh_probe.h
+          grep -n 'zmeshd_ssh_probe' package/fxfall/zmesh/zmesh/Makefile || true
 
       - name: 安装 feeds
         run: |
