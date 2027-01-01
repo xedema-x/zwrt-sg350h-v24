@@ -1,4 +1,4 @@
-name: Build ZWRT v24 (STAR SG350H)
+name: Build ZWRT (STAR SG350H)
 
 on:
   workflow_dispatch:
@@ -24,7 +24,7 @@ env:
 
 jobs:
   build:
-    name: 编译 v24 固件
+    name: 编译固件
     runs-on: ubuntu-22.04
     timeout-minutes: 350
 
@@ -40,7 +40,7 @@ jobs:
       - name: 检出本仓库
         uses: actions/checkout@v4
 
-      - name: 准备 v24 对齐文件
+      - name: 准备对齐文件
         run: |
           mkdir -p files
           need=0
@@ -48,7 +48,7 @@ jobs:
             [ -s "files/$f" ] || need=1
           done
           if [ "$need" = "1" ]; then
-            echo "::group::从备份源拉取 v24 对齐包"
+            echo "::group::从备份源拉取对齐包"
             curl -fsSL --retry 3 --retry-delay 5 -o /tmp/bundle.zip "$BUNDLE_URL"
             unzip -o /tmp/bundle.zip -d files/
             echo "::endgroup::"
@@ -101,15 +101,17 @@ jobs:
       - name: 检出 ZWRT 源码并打补丁
         run: |
           set -e
-          REF="${{ github.event.inputs.zwrt_ref || '7de14a2' }}"
+          REF="${{ github.event.inputs.zwrt_ref || '7de14a2cae0b84d79eb4ce907241dbf0929b7c78' }}"
           echo "目标基线: $REF"
-          git clone --depth 1 "$ZWRT_REPO" ZWRT
+          git init -q ZWRT
           cd ZWRT
-          if ! git fetch --depth 1 origin "$REF" 2>/dev/null; then
+          git remote add origin "$ZWRT_REPO"
+          if ! git fetch --depth 1 origin "$REF"; then
             echo "浅取 $REF 失败，改为完整克隆"
             cd .. && rm -rf ZWRT
             git clone "$ZWRT_REPO" ZWRT
             cd ZWRT
+            git fetch origin "$REF" || true
           fi
           git checkout -q FETCH_HEAD 2>/dev/null || git checkout -q "$REF"
           git log --oneline -1
@@ -157,7 +159,7 @@ jobs:
           assert n == 2, 'Config.in 定制标记数量不对，上游可能已改动'
           PY
 
-      - name: 落地 v24 包选择与 overlay
+      - name: 落地包选择与 overlay
         run: |
           set -e
           cd ZWRT
@@ -315,7 +317,7 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: zwrt-v24-star_sg350h
+          name: zwrt-star_sg350h
           path: |
             ZWRT/bin/targets/zte/zx279133/*.bin
             ZWRT/bin/targets/zte/zx279133/sha256sums.txt
@@ -333,6 +335,6 @@ jobs:
           if git diff --cached --quiet; then
             echo "对齐文件无变化，跳过提交"
           else
-            git commit -m "chore: 固化 v24 对齐文件（自动）"
+            git commit -m "chore: 固化对齐文件（自动）"
             git push origin HEAD:${{ github.ref_name }}
           fi
