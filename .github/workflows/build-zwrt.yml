@@ -6,7 +6,7 @@ on:
       zwrt_ref:
         description: 'ZWRT 基线 commit / 分支'
         required: false
-        default: '7de14a2'
+        default: '7de14a2cae0b84d79eb4ce907241dbf0929b7c78'
       jobs:
         description: '并行编译任务数'
         required: false
